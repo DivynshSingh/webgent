@@ -1,0 +1,528 @@
+import { browser } from '../../shared/browser.js';
+import {
+  SCHEMA_VERSION,
+  type AgentPageContext,
+  type AgentSessionMeta,
+  type AgentSessionRecord,
+  type ChatMessage,
+  type PlanNode,
+  type SessionArchiveExport,
+  type TraceEvent,
+  type TraceEventKind,
+  type TraceToolCall
+} from '../../shared/types.js';
+
+const SESSIONS_INDEX_KEY = 'webgent_sessions_index_v1';
+const sessionKey = (id: string) => `webgent_session_${id}`;
+const artifactKey = (id: string) => `webgent_artifact_${id}`;
+const MAX_STORED_PAGE_CONTEXTS = 25;
+
+interface SessionsIndex {
+  schemaVersion: typeof SCHEMA_VERSION;
+  activeSessionId: string;
+  sessions: AgentSessionMeta[];
+}
+
+export function generateUuid(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function toSessionMeta(session: AgentSessionRecord): AgentSessionMeta {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    sessionId: session.sessionId,
+    title: session.title,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    messageCount: session.messages.length,
+    pageContextCount: session.pageContexts.length,
+    traceCount: session.traceLog.length
+  };
+}
+
+export class SessionStore {
+  private index: SessionsIndex | null = null;
+  private activeSession: AgentSessionRecord | null = null;
+  private initPromise: Promise<AgentSessionRecord> | null = null;
+  private writeChain: Promise<void> = Promise.resolve();
+
+  private enqueueWrite(fn: () => Promise<void>): Promise<void> {
+    this.writeChain = this.writeChain.then(fn).catch(() => undefined);
+    return this.writeChain;
+  }
+
+  /** Returns true when a persisted sessions index exists in local storage. */
+  async hasStoredIndex(): Promise<boolean> {
+    try {
+      const res = await browser.storage.local.get(SESSIONS_INDEX_KEY);
+      const idx = res[SESSIONS_INDEX_KEY] as Partial<SessionsIndex> | undefined;
+      return Boolean(
+        idx &&
+          typeof idx === 'object' &&
+          typeof idx.activeSessionId === 'string' &&
+          Array.isArray(idx.sessions) &&
+          idx.sessions.length > 0
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /** Ensures active session is initialized and all queued storage writes are committed. */
+  async flush(): Promise<void> {
+    await this.ensureLoaded();
+    await this.writeChain;
+  }
+
+  async ensureLoaded(): Promise<AgentSessionRecord> {
+    if (this.activeSession && this.index) return this.activeSession;
+    if (this.initPromise) return this.initPromise;
+
+    this.initPromise = (async () => {
+      try {
+        const res = await browser.storage.local.get(SESSIONS_INDEX_KEY);
+        const idx = res[SESSIONS_INDEX_KEY] as Partial<SessionsIndex> | undefined;
+        if (
+          idx &&
+          typeof idx === 'object' &&
+          typeof idx.activeSessionId === 'string' &&
+          Array.isArray(idx.sessions) &&
+          idx.sessions.length > 0
+        ) {
+          this.index = {
+            schemaVersion: SCHEMA_VERSION,
+            activeSessionId: idx.activeSessionId,
+            sessions: idx.sessions
+          };
+          const loaded = await this.loadSessionRecord(idx.activeSessionId);
+          if (loaded) {
+            this.activeSession = loaded;
+            this.initPromise = null;
+            return loaded;
+          }
+        }
+      } catch {
+        // Fall through to creating an initial session
+      }
+
+      const fresh = await this.createSessionInternal('Session 1');
+      this.initPromise = null;
+      return fresh;
+    })();
+
+    return this.initPromise;
+  }
+
+  private async loadSessionRecord(sessionId: string): Promise<AgentSessionRecord | null> {
+    try {
+      const key = sessionKey(sessionId);
+      const res = await browser.storage.local.get(key);
+      const raw = res[key] as Partial<AgentSessionRecord> | undefined;
+      if (!raw || typeof raw !== 'object' || typeof raw.sessionId !== 'string') {
+        return null;
+      }
+      const rawTyped = raw as Partial<AgentSessionRecord>;
+      const validTraces = Array.isArray(raw.traceLog)
+        ? raw.traceLog.filter(
+            (t): t is TraceEvent =>
+              Boolean(t) &&
+              (t.kind === 'user_message' ||
+                t.kind === 'agent_action' ||
+                t.kind === 'error')
+          )
+        : [];
+      const validContexts = Array.isArray(rawTyped.pageContexts)
+        ? rawTyped.pageContexts.filter(
+            (c): c is AgentPageContext =>
+              Boolean(c) &&
+              typeof c.url === 'string' &&
+              typeof c.simplifiedDom === 'string'
+          )
+        : [];
+
+      return {
+        schemaVersion: SCHEMA_VERSION,
+        sessionId: raw.sessionId,
+        title: raw.title ?? 'Session',
+        createdAt: raw.createdAt ?? Date.now(),
+        updatedAt: raw.updatedAt ?? Date.now(),
+        sharedTabIds: Array.isArray(raw.sharedTabIds)
+          ? raw.sharedTabIds.filter((id): id is number => typeof id === 'number')
+          : [],
+        messages: Array.isArray(raw.messages) ? raw.messages : [],
+        planTree: Array.isArray(raw.planTree) ? raw.planTree : [],
+        pageContexts: validContexts,
+        traceLog: validTraces
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async persistActiveSession(): Promise<void> {
+    if (!this.activeSession || !this.index) return;
+    const sessionSnap = structuredClone(this.activeSession);
+    sessionSnap.updatedAt = Date.now();
+    this.activeSession.updatedAt = sessionSnap.updatedAt;
+
+    const meta = toSessionMeta(sessionSnap);
+    const existingIdx = this.index.sessions.findIndex(
+      (s) => s.sessionId === sessionSnap.sessionId
+    );
+    if (existingIdx >= 0) {
+      this.index.sessions[existingIdx] = meta;
+    } else {
+      this.index.sessions.unshift(meta);
+    }
+    this.index.activeSessionId = sessionSnap.sessionId;
+    const indexSnap = structuredClone(this.index);
+
+    await this.enqueueWrite(async () => {
+      await browser.storage.local.set({
+        [SESSIONS_INDEX_KEY]: indexSnap,
+        [sessionKey(sessionSnap.sessionId)]: sessionSnap
+      });
+    });
+  }
+
+  private async createSessionInternal(
+    title?: string
+  ): Promise<AgentSessionRecord> {
+    if (!this.index) {
+      this.index = {
+        schemaVersion: SCHEMA_VERSION,
+        activeSessionId: '',
+        sessions: []
+      };
+    }
+    const nextNum = this.index.sessions.length + 1;
+    const now = Date.now();
+    const sessionId = generateUuid();
+    const session: AgentSessionRecord = {
+      schemaVersion: SCHEMA_VERSION,
+      sessionId,
+      title: title?.trim() || `Session ${nextNum}`,
+      createdAt: now,
+      updatedAt: now,
+      sharedTabIds: [],
+      messages: [],
+      planTree: [],
+      pageContexts: [],
+      traceLog: []
+    };
+
+    this.activeSession = session;
+    this.index.activeSessionId = sessionId;
+    this.index.sessions.unshift(toSessionMeta(session));
+
+    const indexSnap = structuredClone(this.index);
+    const sessionSnap = structuredClone(session);
+    await this.enqueueWrite(async () => {
+      await browser.storage.local.set({
+        [SESSIONS_INDEX_KEY]: indexSnap,
+        [sessionKey(sessionId)]: sessionSnap
+      });
+    });
+    return session;
+  }
+
+  async createNewSession(title?: string): Promise<AgentSessionRecord> {
+    await this.ensureLoaded();
+    return this.createSessionInternal(title);
+  }
+
+  async switchSession(sessionId: string): Promise<AgentSessionRecord> {
+    await this.ensureLoaded();
+    if (this.activeSession?.sessionId === sessionId) {
+      return this.activeSession;
+    }
+    const loaded = await this.loadSessionRecord(sessionId);
+    if (!loaded) {
+      throw new Error(`Session ${sessionId} not found.`);
+    }
+    this.activeSession = loaded;
+    if (this.index) {
+      this.index.activeSessionId = sessionId;
+      const indexSnap = structuredClone(this.index);
+      await this.enqueueWrite(async () => {
+        await browser.storage.local.set({ [SESSIONS_INDEX_KEY]: indexSnap });
+      });
+    }
+    return loaded;
+  }
+
+  async deleteSession(sessionId: string): Promise<AgentSessionRecord> {
+    await this.ensureLoaded();
+    const target =
+      this.activeSession?.sessionId === sessionId
+        ? this.activeSession
+        : await this.loadSessionRecord(sessionId);
+
+    const keysToRemove = [sessionKey(sessionId)];
+    const legacyArtifacts = (target as { artifactIds?: unknown } | null)?.artifactIds;
+    if (Array.isArray(legacyArtifacts)) {
+      for (const artId of legacyArtifacts) {
+        if (typeof artId === 'string') keysToRemove.push(artifactKey(artId));
+      }
+    }
+
+    if (this.index) {
+      this.index.sessions = this.index.sessions.filter((s) => s.sessionId !== sessionId);
+    }
+
+    await this.enqueueWrite(async () => {
+      const storageLocal = browser.storage.local as unknown as {
+        remove?: (keys: string | string[]) => Promise<void>;
+      };
+      if (typeof storageLocal.remove === 'function') {
+        await storageLocal.remove(keysToRemove);
+      }
+    });
+
+    if (this.index && this.index.sessions.length > 0) {
+      const nextId =
+        this.activeSession?.sessionId === sessionId
+          ? this.index.sessions[0]!.sessionId
+          : this.index.activeSessionId;
+      const next = await this.loadSessionRecord(nextId);
+      if (next) {
+        this.activeSession = next;
+        this.index.activeSessionId = next.sessionId;
+        const indexSnap = structuredClone(this.index);
+        await this.enqueueWrite(async () => {
+          await browser.storage.local.set({ [SESSIONS_INDEX_KEY]: indexSnap });
+        });
+        return next;
+      }
+    }
+
+    return this.createSessionInternal('Session 1');
+  }
+
+  async listSessions(): Promise<{
+    activeSessionId: string;
+    sessions: AgentSessionMeta[];
+  }> {
+    const active = await this.ensureLoaded();
+    return {
+      activeSessionId: active.sessionId,
+      sessions: structuredClone(this.index?.sessions ?? [toSessionMeta(active)])
+    };
+  }
+
+  async getActiveSession(): Promise<AgentSessionRecord> {
+    return this.ensureLoaded();
+  }
+
+  async setSharedTabIds(tabIds: number[]): Promise<void> {
+    const session = await this.ensureLoaded();
+    const next = Array.from(
+      new Set(tabIds.filter((id): id is number => typeof id === 'number'))
+    );
+    const same =
+      next.length === session.sharedTabIds.length &&
+      next.every((id, idx) => id === session.sharedTabIds[idx]);
+    if (same) return;
+    session.sharedTabIds = next;
+    await this.persistActiveSession();
+  }
+
+  async renameSession(sessionId: string, title: string): Promise<AgentSessionMeta | null> {
+    const cleaned = title.replace(/\s+/g, ' ').trim();
+    const active = await this.ensureLoaded();
+    if (!cleaned) {
+      const existing = this.index?.sessions.find((s) => s.sessionId === sessionId);
+      return existing ? structuredClone(existing) : null;
+    }
+
+    const boundedTitle = cleaned.length <= 64 ? cleaned : `${cleaned.slice(0, 61)}…`;
+    if (active.sessionId === sessionId) {
+      active.title = boundedTitle;
+      await this.persistActiveSession();
+      const updatedMeta = toSessionMeta(active);
+      return structuredClone(updatedMeta);
+    }
+
+    const record = await this.loadSessionRecord(sessionId);
+    if (!record || !this.index) return null;
+    record.title = boundedTitle;
+    record.updatedAt = Date.now();
+    const updatedMeta = toSessionMeta(record);
+
+    const existingIdx = this.index.sessions.findIndex((s) => s.sessionId === sessionId);
+    if (existingIdx >= 0) {
+      this.index.sessions[existingIdx] = updatedMeta;
+    } else {
+      this.index.sessions.push(updatedMeta);
+    }
+
+    const indexSnap = structuredClone(this.index);
+    const recordSnap = structuredClone(record);
+    await this.enqueueWrite(async () => {
+      await browser.storage.local.set({
+        [SESSIONS_INDEX_KEY]: indexSnap,
+        [sessionKey(sessionId)]: recordSnap
+      });
+    });
+
+    return structuredClone(updatedMeta);
+  }
+
+  async updateSessionTitleIfDefault(prompt: string, persist = true): Promise<void> {
+    const session = await this.ensureLoaded();
+    if (/^Session \d+$/.test(session.title) && session.messages.length <= 1) {
+      const cleaned = prompt.replace(/\s+/g, ' ').trim();
+      if (cleaned) {
+        session.title = cleaned.length <= 44 ? cleaned : `${cleaned.slice(0, 41)}…`;
+        if (persist) {
+          await this.persistActiveSession();
+        }
+      }
+    }
+  }
+
+  /**
+   * Stores or refreshes only the compact simplified page context understood by the agent
+   * (omitting full HTML or full browser-wide graph trees).
+   */
+  async upsertPageContext(input: {
+    tabId: number;
+    url: string;
+    title: string;
+    simplifiedDom: string;
+  }): Promise<void> {
+    const session = await this.ensureLoaded();
+    const now = Date.now();
+    const entry: AgentPageContext = {
+      tabId: input.tabId,
+      url: input.url,
+      title: input.title,
+      simplifiedDom: input.simplifiedDom,
+      updatedAt: now
+    };
+    const existingIdx = session.pageContexts.findIndex(
+      (c) => (input.url && c.url === input.url) || c.tabId === input.tabId
+    );
+    if (existingIdx >= 0) {
+      session.pageContexts[existingIdx] = entry;
+    } else {
+      session.pageContexts.push(entry);
+      if (session.pageContexts.length > MAX_STORED_PAGE_CONTEXTS) {
+        session.pageContexts.splice(
+          0,
+          session.pageContexts.length - MAX_STORED_PAGE_CONTEXTS
+        );
+      }
+    }
+    await this.persistActiveSession();
+  }
+
+  async appendTrace(input: {
+    kind: TraceEventKind;
+    step?: number;
+    model?: string;
+    latencyMs?: number;
+    text?: string;
+    reasoning?: string;
+    output?: string;
+    url?: string;
+    tabId?: number;
+    toolCalls?: TraceToolCall[];
+  }): Promise<TraceEvent> {
+    const session = await this.ensureLoaded();
+    const event: TraceEvent = {
+      schemaVersion: SCHEMA_VERSION,
+      traceId: generateUuid(),
+      sessionId: session.sessionId,
+      timestamp: Date.now(),
+      kind: input.kind
+    };
+    if (input.step !== undefined) event.step = input.step;
+    if (input.model !== undefined) event.model = input.model;
+    if (input.latencyMs !== undefined) event.latencyMs = input.latencyMs;
+    if (input.text !== undefined) event.text = input.text;
+    if (input.reasoning !== undefined) event.reasoning = input.reasoning;
+    if (input.output !== undefined) event.output = input.output;
+    if (input.url !== undefined) event.url = input.url;
+    if (input.tabId !== undefined) event.tabId = input.tabId;
+    if (input.toolCalls && input.toolCalls.length > 0) {
+      event.toolCalls = input.toolCalls;
+    }
+
+    session.traceLog.push(event);
+    await this.persistActiveSession();
+    return event;
+  }
+
+  async appendMessage(msg: ChatMessage): Promise<ChatMessage> {
+    const session = await this.ensureLoaded();
+    session.messages.push(msg);
+    await this.persistActiveSession();
+    return msg;
+  }
+
+  async updateMessageTipStatus(
+    messageId: string,
+    status: 'accepted' | 'dismissed'
+  ): Promise<void> {
+    const session = await this.ensureLoaded();
+    const target = session.messages.find((m) => m.id === messageId);
+    if (target?.tip) {
+      target.tip.status = status;
+      await this.persistActiveSession();
+    }
+  }
+
+  async clearActiveMessages(): Promise<void> {
+    const session = await this.ensureLoaded();
+    session.messages = [];
+    session.planTree = [];
+    session.pageContexts = [];
+    session.traceLog = [];
+    await this.persistActiveSession();
+  }
+
+  async setPlanTree(planTree: PlanNode[]): Promise<void> {
+    const session = await this.ensureLoaded();
+    session.planTree = structuredClone(planTree);
+    await this.persistActiveSession();
+  }
+
+  async exportArchive(sessionId?: string): Promise<SessionArchiveExport> {
+    await this.ensureLoaded();
+    const targetIds = sessionId
+      ? [sessionId]
+      : (this.index?.sessions ?? []).map((s) => s.sessionId);
+
+    const bundles: AgentSessionRecord[] = [];
+    for (const id of targetIds) {
+      const record =
+        this.activeSession?.sessionId === id
+          ? structuredClone(this.activeSession)
+          : await this.loadSessionRecord(id);
+      if (!record) continue;
+      bundles.push(record);
+    }
+
+    return {
+      schemaVersion: SCHEMA_VERSION,
+      exportKind: 'webgent-session-archive',
+      exportedAt: new Date().toISOString(),
+      sessions: bundles
+    };
+  }
+}
