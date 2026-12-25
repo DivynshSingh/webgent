@@ -17,6 +17,10 @@ vi.mock('webextension-polyfill', () => ({
   }
 }));
 
+import {
+  LLMRequestError,
+  toOpenAIMessages
+} from '../src/background/llm/openaiCompatibleTransport.js';
 import { RoutedLLMClient } from '../src/background/llm/providerFactory.js';
 import {
   normalizeSubqInvokeUrl,
@@ -170,7 +174,7 @@ describe('SubqSavantClient, RoutedLLMClient & per-provider settings', () => {
     );
   });
 
-  it('defaults to subq-savant and preserves per-provider configs when switching', async () => {
+  it('defaults to subq-savant and purges stale/deleted provider credentials when updated or switched', async () => {
     const initial = await getSettings();
     expect(initial.provider).toBe('subq-savant');
     expect(initial.invokeUrl).toBe('https://api.subq.ai/v1/chat/completions');
@@ -183,17 +187,86 @@ describe('SubqSavantClient, RoutedLLMClient & per-provider settings', () => {
       apiKey: 'subq-key-1'
     });
 
-    await saveSettings({
+    const switchedNim = await saveSettings({
       provider: 'nvidia-nim',
       invokeUrl: 'https://integrate.api.nvidia.com/v1/chat/completions',
       model: 'thinkingmachines/inkling-2-mini',
       apiKey: 'nvapi-key-2'
     });
+    expect(switchedNim.providerConfigs?.['subq-savant']).toBeUndefined();
+    expect(switchedNim.providerConfigs?.['nvidia-nim']?.apiKey).toBe('nvapi-key-2');
 
-    // Switching back without resending invokeUrl/model restores saved SubQ config
-    const restoredSubq = await saveSettings({ provider: 'subq-savant' });
-    expect(restoredSubq.provider).toBe('subq-savant');
-    expect(restoredSubq.model).toBe('subq-savant-latest');
-    expect(restoredSubq.apiKey).toBe('subq-key-1');
+    // Switching back clears previous provider credentials rather than leaving stale keys around
+    const switchedBack = await saveSettings({ provider: 'subq-savant' });
+    expect(switchedBack.provider).toBe('subq-savant');
+    expect(switchedBack.apiKey).toBe('');
+    expect(switchedBack.providerConfigs).toEqual({});
+  });
+
+  it('sanitizes unpaired UTF-16 surrogates, repairs unclosed tool calls, and logs request/response telemetry with word counts', async () => {
+    // Sliced emoji creates a lone high surrogate that breaks strict OpenAI/SubQ JSON parsers if unsanitized
+    const brokenEmojiSlice = '🇮🇳'.slice(0, 1);
+    const openAiMsgs = toOpenAIMessages('System ' + brokenEmojiSlice, [
+      {
+        role: 'assistant',
+        text: '',
+        toolCalls: [{ id: 'tc-1', name: 'scan_page', args: { label: brokenEmojiSlice } }]
+      },
+      // Next message is user without preceding tool reply (simulates rolled-back/interrupted step)
+      { role: 'user', text: 'Next step' },
+      // Stray orphan tool reply should also be dropped safely
+      { role: 'tool', toolCallId: 'tc-orphan', name: 'scan_page', content: 'orphan' }
+    ]);
+
+    expect(JSON.stringify(openAiMsgs)).not.toContain('\\ud83c');
+    expect(openAiMsgs.map((m) => m.role)).toEqual([
+      'system',
+      'assistant',
+      'tool',
+      'user'
+    ]);
+    expect(openAiMsgs[2]?.tool_call_id).toBe('tc-1');
+
+    // Telemetry word counts on success & LLMRequestError on HTTP 400
+    const client = new SubqSavantClient();
+    globalThis.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'Four words right here' } }]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    ) as unknown as typeof fetch;
+
+    const okRes = await client.infer({
+      settings: makeSubqSettings({ stream: false }),
+      systemPrompt: 'Two words',
+      messages: [{ role: 'user', text: 'Three input words' }],
+      tools: sampleTools
+    });
+    expect(okRes.telemetry?.req.wordCount).toBeGreaterThan(0);
+    expect(okRes.telemetry?.resp.wordCount).toBeGreaterThanOrEqual(4);
+
+    globalThis.fetch = vi.fn(async () =>
+      new Response('Bad messages payload', { status: 400 })
+    ) as unknown as typeof fetch;
+
+    let capturedErr: unknown;
+    try {
+      await client.infer({
+        settings: makeSubqSettings({ stream: false }),
+        systemPrompt: 'Sys',
+        messages: [{ role: 'user', text: 'Fail please' }],
+        tools: []
+      });
+    } catch (e) {
+      capturedErr = e;
+    }
+
+    expect(capturedErr).toBeInstanceOf(LLMRequestError);
+    const reqErr = capturedErr as LLMRequestError;
+    expect(reqErr.message).toContain('SubQ Savant API error (400)');
+    expect(reqErr.reqLog?.wordCount).toBeGreaterThan(0);
+    expect(reqErr.respLog?.data.status).toBe(400);
   });
 });

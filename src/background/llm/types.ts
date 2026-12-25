@@ -1,4 +1,8 @@
-import type { AgentSettings } from '../../shared/types.js';
+import type {
+  AgentSettings,
+  LlmApiRequestLog,
+  LlmApiResponseLog
+} from '../../shared/types.js';
 
 export interface JsonSchemaProperty {
   type: 'string' | 'number' | 'integer' | 'boolean' | 'array' | 'object';
@@ -57,10 +61,16 @@ export interface LLMRequest {
   callbacks?: LLMInferenceCallbacks;
 }
 
+export interface LLMResponseTelemetry {
+  req: LlmApiRequestLog;
+  resp: LlmApiResponseLog;
+}
+
 export interface LLMResponse {
   text: string;
   reasoningText?: string;
   toolCalls: ToolCall[];
+  telemetry?: LLMResponseTelemetry;
 }
 
 /**

@@ -1,4 +1,4 @@
-import { canonicalizeUrl, isScriptableUrl } from '../../shared/browser.js';
+import { browser, canonicalizeUrl, isScriptableUrl } from '../../shared/browser.js';
 import type { ReadTextChunkResponse } from '../../shared/messages.js';
 import type {
   AgentSettings,
@@ -7,9 +7,17 @@ import type {
 } from '../../shared/types.js';
 import type { StateGraphStore } from '../graph/stateGraphStore.js';
 import type { SessionStore } from '../sessions/sessionStore.js';
+import type { ToolSuggestionStore } from '../skills/toolSuggestionStore.js';
 import type { TabManager } from '../tabs/tabManager.js';
+import {
+  defaultParserRegistry,
+  detectDocumentKindFromUrl,
+  formatCompressedDomForLLM,
+  type ParserFormatHint
+} from './parsers/parserRegistry.js';
 
-export { ADAPTIVE_PLAN_TOOLS, AGENT_TOOLS } from './toolDefinitions.js';
+export { ADAPTIVE_PLAN_TOOLS, AGENT_TOOLS, getToolFamilies } from './toolDefinitions.js';
+export { formatCompressedDomForLLM };
 
 export interface ToolExecutionContext {
   activeTabId: number;
@@ -19,6 +27,8 @@ export interface ToolExecutionContext {
   store: StateGraphStore;
   tabManager: TabManager;
   sessionStore?: SessionStore;
+  toolSuggestionStore?: ToolSuggestionStore;
+  targetSessionId?: string;
   planNodeId?: string | null;
   signal: AbortSignal;
   onProgress: (phase: string, detail: string, managedCount?: number) => Promise<void>;
@@ -48,15 +58,33 @@ export async function executeAgentTool(
       ? args.tabId
       : ctx.activeTabId;
 
-  const savePageContext = async (tabId: number, graph: CompressedDomGraph) => {
-    const simplifiedDom = formatCompressedDomForLLM(graph);
-    await ctx.sessionStore?.upsertPageContext({
-      tabId,
-      url: graph.url,
-      title: graph.title,
-      simplifiedDom
-    });
+  const savePageContext = async (
+    tabId: number,
+    graph: CompressedDomGraph | undefined,
+    fallback?: { url: string; title: string; simplifiedOutput: string }
+  ) => {
+    const simplifiedDom = graph
+      ? formatCompressedDomForLLM(graph)
+      : fallback?.simplifiedOutput ?? '';
+    await ctx.sessionStore?.upsertPageContext(
+      {
+        tabId,
+        url: graph?.url ?? fallback?.url ?? '',
+        title: graph?.title ?? fallback?.title ?? '',
+        simplifiedDom
+      },
+      ctx.targetSessionId
+    );
     return simplifiedDom;
+  };
+
+  const resolveTabUrl = async (tabId: number): Promise<string> => {
+    const snap = await ctx.store.getGraphSnapshot();
+    const fromStore = snap.tabs[String(tabId)]?.url;
+    if (fromStore) return fromStore;
+    const fromTab = await browser.tabs.get(tabId).catch(() => null);
+    if (fromTab?.url) return fromTab.url;
+    return tabId === ctx.activeTabId ? ctx.activeUrl : '';
   };
 
   let outcome: ToolExecutionOutcome;
@@ -86,6 +114,13 @@ export async function executeAgentTool(
         break;
       }
 
+      const detected = detectDocumentKindFromUrl(targetUrl);
+      if (!defaultParserRegistry.resolve(detected.kind, 'auto')) {
+        const msg = `Unsupported file type (${detected.label}) at ${targetUrl}. Suggest a parser via suggest_tool if needed and continue.`;
+        outcome = { content: msg, isError: true };
+        break;
+      }
+
       await ctx.onProgress('Open', query || targetUrl, 1);
       const { tabId } = await ctx.tabManager.openManagedTabInGroup({
         url: targetUrl,
@@ -96,17 +131,32 @@ export async function executeAgentTool(
       });
       ctx.registerManagedTab(tabId, keepOpen);
       await ctx.tabManager.waitForTabLoad(tabId);
-      const { graph } = await ctx.tabManager.scanTabDomWithArtifacts(tabId);
-      const simplifiedDom = await savePageContext(tabId, graph);
-      await ctx.sessionStore?.recordActionLedger({
-        tool: 'open_tab',
-        detail: `${targetUrl} -> tab #${tabId} (${keepOpen ? 'keepOpen' : 'temp'})`,
-        managedTabId: tabId
-      });
+      const parsed = await defaultParserRegistry.parsePage(
+        { tabId, url: targetUrl, signal: ctx.signal },
+        { tabManager: ctx.tabManager, store: ctx.store }
+      );
+      const simplifiedOutput = parsed.ok
+        ? await savePageContext(tabId, parsed.domGraph, {
+            url: parsed.url,
+            title: parsed.title,
+            simplifiedOutput: parsed.simplifiedOutput
+          })
+        : parsed.simplifiedOutput;
+      await ctx.sessionStore?.recordActionLedger(
+        {
+          tool: 'open_tab',
+          detail: `${targetUrl} -> tab #${tabId} (auto-purged at task end)`,
+          managedTabId: tabId
+        },
+        ctx.targetSessionId
+      );
       outcome = {
-        content: `OPENED MANAGED TAB #${tabId} (${keepOpen ? 'kept open' : 'temporary'})\n${simplifiedDom}`,
+        content: parsed.ok
+          ? `OPENED MANAGED TAB #${tabId} (${parsed.kind})\n${simplifiedOutput}`
+          : simplifiedOutput,
+        isError: !parsed.ok,
         scannedTabId: tabId,
-        urlsExplored: [graph.url || targetUrl]
+        urlsExplored: parsed.ok ? [parsed.url || targetUrl] : []
       };
       break;
     }
@@ -116,11 +166,14 @@ export async function executeAgentTool(
       const closed = await ctx.tabManager.closeManagedTab(tabId);
       if (closed) {
         ctx.unregisterManagedTab(tabId);
-        await ctx.sessionStore?.recordActionLedger({
-          tool: 'close_tab',
-          detail: `Closed managed tab #${tabId}`,
-          managedTabId: tabId
-        });
+        await ctx.sessionStore?.recordActionLedger(
+          {
+            tool: 'close_tab',
+            detail: `Closed managed tab #${tabId}`,
+            managedTabId: tabId
+          },
+          ctx.targetSessionId
+        );
       }
       outcome = closed
         ? { content: `Closed managed tab #${tabId}.` }
@@ -133,10 +186,24 @@ export async function executeAgentTool(
 
     case 'scan_page': {
       const tabId = resolveTabId();
-      await ctx.onProgress('Scan', `Reading DOM #${tabId}`);
-      const { graph } = await ctx.tabManager.scanTabDomWithArtifacts(tabId);
-      const simplifiedDom = await savePageContext(tabId, graph);
-      outcome = { content: simplifiedDom, scannedTabId: tabId };
+      const format: ParserFormatHint =
+        args.format === 'xml' || args.format === 'html' ? args.format : 'auto';
+      await ctx.onProgress('Scan', `Reading #${tabId}`);
+      const url = await resolveTabUrl(tabId);
+      const parsed = await defaultParserRegistry.parsePage(
+        { tabId, url, format, signal: ctx.signal },
+        { tabManager: ctx.tabManager, store: ctx.store }
+      );
+      if (!parsed.ok) {
+        outcome = { content: parsed.simplifiedOutput, isError: true };
+        break;
+      }
+      const simplifiedOutput = await savePageContext(tabId, parsed.domGraph, {
+        url: parsed.url,
+        title: parsed.title,
+        simplifiedOutput: parsed.simplifiedOutput
+      });
+      outcome = { content: simplifiedOutput, scannedTabId: tabId };
       break;
     }
 
@@ -193,8 +260,19 @@ export async function executeAgentTool(
       const state = await ctx.store.getGraphSnapshot();
       let graph = state.tabs[String(tabId)]?.domSubgraph ?? null;
       if (!graph) {
-        const scanned = await ctx.tabManager.scanTabDomWithArtifacts(tabId);
-        graph = scanned.graph;
+        const url = await resolveTabUrl(tabId);
+        const parsed = await defaultParserRegistry.parsePage(
+          { tabId, url, signal: ctx.signal },
+          { tabManager: ctx.tabManager, store: ctx.store }
+        );
+        if (!parsed.ok || !parsed.domGraph) {
+          outcome = {
+            content: parsed.simplifiedOutput || `Cannot extract from tab #${tabId}.`,
+            isError: true
+          };
+          break;
+        }
+        graph = parsed.domGraph;
       }
 
       const matches: Array<{
@@ -279,10 +357,13 @@ export async function executeAgentTool(
         await ctx.tabManager.waitForTabLoad(tabId, 10000).catch(() => undefined);
       }
       if (res.ok) {
-        await ctx.sessionStore?.recordActionLedger({
-          tool: 'click_element',
-          detail: `tab #${tabId} #${nodeId}: ${res.message}`
-        });
+        await ctx.sessionStore?.recordActionLedger(
+          {
+            tool: 'click_element',
+            detail: `tab #${tabId} #${nodeId}: ${res.message}`
+          },
+          ctx.targetSessionId
+        );
       }
       const { beforeHtml: _b, afterHtml: _a, ...compactRes } = res;
       outcome = {
@@ -407,6 +488,55 @@ export async function executeAgentTool(
         const openedTabs: Array<{ url: string; tabId: number }> = [];
         for (const targetUrl of batch) {
           if (ctx.signal.aborted) break;
+          const preCheck = detectDocumentKindFromUrl(targetUrl);
+          if (preCheck.kind === 'xml') {
+            const xmlParsed = await defaultParserRegistry.parsePage(
+              { tabId: ctx.activeTabId, url: targetUrl, format: 'xml', signal: ctx.signal },
+              { tabManager: ctx.tabManager, store: ctx.store }
+            );
+            if (xmlParsed.ok && xmlParsed.domGraph) {
+              const graph = xmlParsed.domGraph;
+              await savePageContext(ctx.activeTabId, graph);
+              const excerpt = graph.contentBlocks.map((b) => b.text).join('\n').slice(0, 6000);
+              const sections = buildSectionsFromBlocks(graph.contentBlocks);
+              await ctx.store.savePageKnowledge({
+                url: graph.url || targetUrl,
+                title: graph.title || targetUrl,
+                summary: buildAutoSummary(graph.title, graph.contentBlocks),
+                keyFacts: graph.links.slice(0, 8).map((l) => l.href),
+                sections: sections.slice(0, 8),
+                tags: ['xml', 'explored'],
+                rawExcerpt: excerpt.slice(0, 4000),
+                sourceTabId: null,
+                parentUrl: ctx.activeUrl || null
+              });
+              knowledgeSaved += 1;
+              results.push({
+                url: graph.url || targetUrl,
+                title: graph.title,
+                status: 'ok',
+                sections: sections.slice(0, 8),
+                excerpt
+              });
+            } else {
+              results.push({
+                url: targetUrl,
+                status: 'error',
+                error: xmlParsed.error ?? `XML unreadable at ${targetUrl}`
+              });
+            }
+            continue;
+          }
+
+          if (!defaultParserRegistry.resolve(preCheck.kind, 'auto')) {
+            results.push({
+              url: targetUrl,
+              status: 'error',
+              error: `Unsupported file type (${preCheck.label}) — suggest a '${preCheck.kind}_parser' tool via suggest_tool.`
+            });
+            continue;
+          }
+
           try {
             const { tabId } = await ctx.tabManager.openManagedTabInGroup({
               url: targetUrl,
@@ -433,16 +563,31 @@ export async function executeAgentTool(
               await ctx.tabManager.waitForTabLoad(tabId);
               if (ctx.signal.aborted) return;
 
-              const { graph } =
-                await ctx.tabManager.scanTabDomWithArtifacts(tabId, {
+              const parsed = await defaultParserRegistry.parsePage(
+                {
+                  tabId,
+                  url,
                   maxNodes: 150,
                   maxContentChars: 4000,
-                  includeHtml: false
+                  signal: ctx.signal
+                },
+                { tabManager: ctx.tabManager, store: ctx.store }
+              );
+
+              if (!parsed.ok || !parsed.domGraph) {
+                results.push({
+                  url,
+                  status: 'error',
+                  error: parsed.error ?? parsed.simplifiedOutput
                 });
+                return;
+              }
+
+              const graph = parsed.domGraph;
               await savePageContext(tabId, graph);
 
               let extraBlocks = graph.contentBlocks;
-              if (graph.contentBlocks.length >= 12) {
+              if (parsed.kind === 'html' && graph.contentBlocks.length >= 12) {
                 try {
                   const chunk = await ctx.tabManager.sendToTab<ReadTextChunkResponse>(tabId, {
                     type: 'READ_TEXT_CHUNK',
@@ -583,64 +728,48 @@ export async function executeAgentTool(
       break;
     }
 
+    case 'suggest_tool': {
+      const toolName =
+        typeof args.name === 'string' && args.name.trim() ? args.name.trim() : '';
+      const reason =
+        typeof args.reason === 'string' && args.reason.trim()
+          ? args.reason.trim()
+          : 'Capability gap encountered';
+      if (!toolName) {
+        outcome = { content: 'Tool name is required for suggest_tool.', isError: true };
+        break;
+      }
+      const suggestionInput: {
+        name: string;
+        category?: string;
+        reason: string;
+        sampleUseCase?: string;
+      } = { name: toolName, reason };
+      if (typeof args.category === 'string' && args.category.trim()) {
+        suggestionInput.category = args.category.trim();
+      }
+      if (typeof args.sampleUseCase === 'string' && args.sampleUseCase.trim()) {
+        suggestionInput.sampleUseCase = args.sampleUseCase.trim();
+      }
+      const recorded = ctx.toolSuggestionStore
+        ? await ctx.toolSuggestionStore.suggestTool(suggestionInput)
+        : suggestionInput;
+      outcome = {
+        content: JSON.stringify({
+          ok: true,
+          recordedUnder: 'Options > Capabilities > Suggestions',
+          suggestion: recorded
+        })
+      };
+      break;
+    }
+
     default:
       outcome = { content: `Unknown tool "${name}".`, isError: true };
       break;
   }
 
   return outcome;
-}
-
-/**
- * Formats a `CompressedDomGraph` into a compact, tree-structured representation
- * using `#nodeId` handles so the agent can traverse and act on elements cleanly.
- */
-export function formatCompressedDomForLLM(graph: CompressedDomGraph): string {
-  const lines: string[] = [];
-  lines.push(`PAGE: ${graph.title || '(untitled)'}`);
-  lines.push(`URL: ${graph.url}`);
-  lines.push(
-    `VIEWPORT: ${graph.viewport.width}x${graph.viewport.height}, scroll=${graph.viewport.scrollProgressPct}% (kept=${graph.stats.keptNodes}/${graph.stats.totalElementsScanned}, interactive=${graph.stats.interactiveCount}${graph.stats.truncated ? ', truncated' : ''})`
-  );
-
-  const emittedNodeIds = new Set<number>();
-  if (graph.nodes.length > 0) {
-    lines.push('DOM_TREE:');
-    for (const node of graph.nodes.slice(0, 150)) {
-      emittedNodeIds.add(node.id);
-      const indent = '  '.repeat(Math.min(5, node.depth));
-      const attrParts: string[] = [];
-      if (node.attrs?.href) attrParts.push(`href="${node.attrs.href}"`);
-      if (node.attrs?.type) attrParts.push(`type=${node.attrs.type}`);
-      if (node.attrs?.placeholder) attrParts.push(`placeholder="${node.attrs.placeholder}"`);
-      if (node.attrs?.ariaLabel) attrParts.push(`aria="${node.attrs.ariaLabel}"`);
-      if (node.attrs?.value) attrParts.push(`value="${node.attrs.value}"`);
-      if (node.attrs?.editable) attrParts.push('editable');
-      if (node.attrs?.disabled) attrParts.push('disabled');
-
-      const attrStr = attrParts.length > 0 ? ` {${attrParts.join(', ')}}` : '';
-      const textStr = node.text ? ` "${node.text}"` : '';
-      lines.push(
-        `${indent}#${node.id} <${node.tag}${node.interactive ? '*' : ''}>${textStr}${attrStr}`
-      );
-    }
-  }
-
-  const extraBlocks = graph.contentBlocks
-    .filter((b) => !emittedNodeIds.has(b.nodeId))
-    .slice(0, 10);
-  if (extraBlocks.length > 0) {
-    lines.push('CONTENT:');
-    let chars = 0;
-    for (const block of extraBlocks) {
-      const line = `#${block.nodeId} <${block.tag}> ${block.text}`;
-      if (chars + line.length > 2000) break;
-      lines.push(line);
-      chars += line.length;
-    }
-  }
-
-  return lines.join('\n');
 }
 
 function buildSectionsFromBlocks(

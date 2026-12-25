@@ -1,4 +1,6 @@
+import type { ToolFamilyDescriptor } from '../../shared/types.js';
 import type { ToolDefinition } from '../llm/types.js';
+import { defaultParserRegistry } from './parsers/parserRegistry.js';
 
 /**
  * Adaptive planning & context-management tools allowing the agent to organize
@@ -151,6 +153,33 @@ export const ADAPTIVE_PLAN_TOOLS: ToolDefinition[] = [
       },
       required: ['name', 'description', 'steps']
     }
+  },
+  {
+    name: 'suggest_tool',
+    description:
+      'Suggest a missing tool, math utility, or file parser (e.g. calculator, pdf_parser, csv_parser) to show under Options > Capabilities > Suggestions.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: {
+          type: 'string',
+          description: 'Short tool name identifier (e.g. "calculator", "pdf_parser").'
+        },
+        category: {
+          type: 'string',
+          description: 'Category such as "math", "parser", "extraction", or "browser".'
+        },
+        reason: {
+          type: 'string',
+          description: 'Concise reason why this capability is needed right now.'
+        },
+        sampleUseCase: {
+          type: 'string',
+          description: 'Optional short example of what the suggested tool would do.'
+        }
+      },
+      required: ['name', 'reason']
+    }
   }
 ];
 
@@ -186,7 +215,7 @@ export const AGENT_TOOLS: ToolDefinition[] = [
         },
         keepOpen: {
           type: 'boolean',
-          description: 'Set true to keep the tab open after the task (default true for interactive tabs opened via open_tab; close later with close_tab when temporary).'
+          description: 'Keep open during intermediate steps of this task (default true while running; all agent-opened tabs are automatically purged when the task ends).'
         }
       }
     }
@@ -209,13 +238,18 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   {
     name: 'scan_page',
     description:
-      'Scans the DOM of a shared or agent-managed tab (defaults to active shared tab), excluding <canvas>, and returns a simplified DOM_TREE with #nodeIds.',
+      'Polymorphic page parser: scans HTML DOM (excluding <canvas>) or XML/sitemap/RSS documents into #nodeIds; gracefully reports unsupported binary/PDF files without crashing.',
     parameters: {
       type: 'object',
       properties: {
         tabId: {
           type: 'integer',
           description: 'Optional target tabId. Omit for the active shared tab.'
+        },
+        format: {
+          type: 'string',
+          enum: ['auto', 'html', 'xml'],
+          description: 'Optional parser override (defaults to auto-detect from URL/MIME).'
         }
       }
     }
@@ -477,3 +511,61 @@ export const AGENT_TOOLS: ToolDefinition[] = [
     }
   }
 ];
+
+/** Dynamic capability catalog shared with the Options > Capabilities panel. */
+export function getToolFamilies(): ToolFamilyDescriptor[] {
+  const byName = new Map(
+    [...AGENT_TOOLS, ...ADAPTIVE_PLAN_TOOLS].map((t) => [t.name, t])
+  );
+  const pick = (names: string[]) =>
+    names
+      .map((n) => byName.get(n))
+      .filter((t): t is ToolDefinition => Boolean(t))
+      .map((t) => ({ name: t.name, description: t.description }));
+
+  const parserNames = defaultParserRegistry
+    .getCapabilities()
+    .map((p) => p.name)
+    .join(', ');
+
+  return [
+    {
+      id: 'family:planning',
+      name: 'Planning & Adaptation',
+      description: 'Segregated planning, recursive breakdown, user blocking, skills & tool suggestions.',
+      tools: pick([
+        'update_plan',
+        'decompose_step',
+        'complete_step',
+        'ask_user',
+        'use_tool_strategy',
+        'propose_skill',
+        'suggest_tool'
+      ])
+    },
+    {
+      id: 'family:parsers',
+      name: 'Document Parsers & Search',
+      description: `Polymorphic document reading (${parserNames}), regex extraction, and text pagination.`,
+      tools: pick(['scan_page', 'read_page_content', 'find_on_page', 'extract_page_data'])
+    },
+    {
+      id: 'family:tabs',
+      name: 'Browser & Tab Exploration',
+      description: 'State graph inspection, managed Webgent tab creation, batch crawling, and tab cleanup.',
+      tools: pick(['get_browser_graph', 'open_tab', 'close_tab', 'explore_links_in_tab_group'])
+    },
+    {
+      id: 'family:dom',
+      name: 'DOM Manipulation',
+      description: 'Element clicks, form editing, viewport scrolling, and scoped CSS injection.',
+      tools: pick(['scroll_page', 'click_element', 'edit_element', 'apply_page_style'])
+    },
+    {
+      id: 'family:knowledge',
+      name: 'State-Node Knowledge',
+      description: 'Persist and retrieve synthesized page summaries along browser state nodes.',
+      tools: pick(['save_page_knowledge', 'query_stored_knowledge'])
+    }
+  ];
+}

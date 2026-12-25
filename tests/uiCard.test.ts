@@ -1019,4 +1019,146 @@ describe('WebgentCardUI + CrtTvWidget', () => {
     });
     expect(card.style.display).toBe('none');
   });
+
+  it('preserves TV/cursor grab offset relative to card when hover-collapsed card is repositioned and re-expanded', () => {
+    const snap = makeSnapshot({ hoverExpand: true, crtSize: 72 });
+    mountCard(snap, true);
+
+    const anchor = capturedShadow!.querySelector('.wg-anchor') as HTMLDivElement;
+    const header = capturedShadow!.querySelector('.wg-header') as HTMLDivElement;
+    const card = capturedShadow!.querySelector('.wg-card') as HTMLDivElement;
+    const tv = capturedShadow!.querySelector('.wg-tv-btn') as HTMLButtonElement;
+
+    // Mock layout rect so card sits at (left: 400, top: 200, width: 396, height: 520)
+    card.getBoundingClientRect = () =>
+      ({ left: 400, top: 200, width: 396, height: 520, right: 796, bottom: 720, x: 400, y: 200, toJSON: () => ({}) }) as DOMRect;
+    anchor.getBoundingClientRect = () =>
+      card.style.display === 'flex'
+        ? card.getBoundingClientRect()
+        : ({ left: parseInt(anchor.style.left || '562', 10), top: parseInt(anchor.style.top || '178', 10), width: 72, height: 80, right: 0, bottom: 0, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+
+    const makePointerEvent = (
+      type: string,
+      opts: { button?: number; pointerId?: number; clientX: number; clientY: number }
+    ) =>
+      Object.assign(
+        new window.MouseEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          button: opts.button ?? 0,
+          clientX: opts.clientX,
+          clientY: opts.clientY
+        }),
+        { pointerId: opts.pointerId ?? 2 }
+      );
+
+    // Grab from middle of top bar: (400 + 198 = 598, 200 + 18 = 218)
+    act(() => {
+      header.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 2, clientX: 598, clientY: 218 }));
+      anchor.dispatchEvent(makePointerEvent('pointermove', { pointerId: 2, clientX: 608, clientY: 218 }));
+      anchor.dispatchEvent(makePointerEvent('pointermove', { pointerId: 2, clientX: 748, clientY: 228 }));
+      anchor.dispatchEvent(makePointerEvent('pointerup', { pointerId: 2, clientX: 748, clientY: 228 }));
+    });
+
+    // Collapsed TV rests centered under drop point (748 - 36 = 712, 228 - 40 = 188)
+    expect(card.style.display).toBe('none');
+    expect(anchor.style.left).toBe('712px');
+    expect(anchor.style.top).toBe('188px');
+
+    // Re-expand by hovering TV: card upper-left opens at (748 - 198 = 550, 228 - 18 = 210),
+    // keeping cursor (748, 228) at middle of top bar (198, 18) inside card!
+    act(() => {
+      tv.dispatchEvent(new window.MouseEvent('mouseenter', { bubbles: true }));
+      vi.advanceTimersByTime(160);
+    });
+    expect(card.style.display).toBe('flex');
+    expect(anchor.style.left).toBe('550px');
+    expect(anchor.style.top).toBe('210px');
+  });
+
+  it('displays plan step denominator instead of maxSteps and shows ~...~ waiting loader while running', () => {
+    const runningSnap: UiSnapshot = {
+      ...makeSnapshot({ maxSteps: 25 }),
+      runState: {
+        runId: 'run-plan-1',
+        running: true,
+        phase: 'Think',
+        detail: 'Step 4',
+        step: 4,
+        maxSteps: 25,
+        activeManagedTabs: 0,
+        liveSteps: [],
+        startedAt: Date.now(),
+        updatedAt: Date.now()
+      },
+      planTree: [
+        {
+          schemaVersion: '1.0.0',
+          id: 'p1',
+          parentId: null,
+          depth: 1,
+          title: 'Scout links',
+          goal: 'Scout',
+          successCriteria: 'Done',
+          status: 'completed',
+          attempts: 1,
+          subtasks: [],
+          linkedRevisionIds: [],
+          linkedArtifactIds: [],
+          createdAt: 1,
+          updatedAt: 2
+        },
+        {
+          schemaVersion: '1.0.0',
+          id: 'p2',
+          parentId: null,
+          depth: 1,
+          title: 'Read top pages',
+          goal: 'Read',
+          successCriteria: 'Done',
+          status: 'in_progress',
+          attempts: 1,
+          subtasks: [],
+          linkedRevisionIds: [],
+          linkedArtifactIds: [],
+          createdAt: 1,
+          updatedAt: 2
+        },
+        {
+          schemaVersion: '1.0.0',
+          id: 'p3',
+          parentId: null,
+          depth: 1,
+          title: 'Synthesize',
+          goal: 'Table',
+          successCriteria: 'Done',
+          status: 'pending',
+          attempts: 0,
+          subtasks: [],
+          linkedRevisionIds: [],
+          linkedArtifactIds: [],
+          createdAt: 1,
+          updatedAt: 2
+        }
+      ],
+      messages: [
+        {
+          id: 'u1',
+          role: 'user',
+          text: 'Rank richest industries',
+          timestamp: Date.now()
+        }
+      ]
+    };
+
+    mountCard(runningSnap, true);
+
+    const statusText = capturedShadow!.querySelector('.wg-status-text') as HTMLSpanElement;
+    expect(statusText.textContent).toContain('Think 2/3');
+    expect(statusText.textContent).not.toContain('/25');
+
+    const loader = capturedShadow!.querySelector('[data-testid="wg-waiting-loader"]');
+    expect(loader).not.toBeNull();
+    expect(loader?.textContent).toContain('~...~');
+  });
 });

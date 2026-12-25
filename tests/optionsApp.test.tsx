@@ -89,6 +89,45 @@ const mocks = vi.hoisted(() => ({
         }
       };
     }
+    if (msg.type === 'GET_CAPABILITIES') {
+      return {
+        ok: true,
+        toolFamilies: [
+          {
+            id: 'family:parsers',
+            name: 'Document Parsers & Search',
+            description: 'Polymorphic parsing',
+            tools: [{ name: 'scan_page', description: 'HTML/XML scan' }]
+          }
+        ],
+        parsers: [
+          {
+            id: 'parser:xml',
+            name: 'XML / Sitemap Parser',
+            supportedKinds: ['xml'],
+            description: 'Parses .xml feeds'
+          }
+        ],
+        skills: [],
+        suggestions: [
+          {
+            schemaVersion: '1.0.0',
+            id: 'sug-calc',
+            name: 'calculator',
+            category: 'math',
+            reason: 'Compute weighted shares cleanly',
+            sampleUseCase: 'Sum percentages',
+            status: 'suggested',
+            requestCount: 1,
+            createdAt: Date.now(),
+            updatedAt: Date.now()
+          }
+        ]
+      };
+    }
+    if (msg.type === 'RESPOND_TOOL_SUGGESTION') {
+      return { ok: true, suggestions: [] };
+    }
     return { ok: true };
   })
 }));
@@ -341,5 +380,49 @@ describe('OptionsApp React + Recoil Deck', () => {
       URL.createObjectURL = origCreateObjectUrl;
       URL.revokeObjectURL = origRevokeObjectUrl;
     }
+  });
+
+  it('renders Capabilities & Suggested Tools column tab and handles suggestion approvals', async () => {
+    await act(async () => {
+      root = createRoot(container!);
+      root.render(
+        <RecoilRoot>
+          <OptionsApp />
+        </RecoilRoot>
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const capTabBtn = Array.from(container!.querySelectorAll('button.nav-tab')).find((b) =>
+      b.textContent?.includes('Capabilities')
+    ) as HTMLButtonElement;
+    expect(capTabBtn).toBeTruthy();
+    expect(capTabBtn.textContent).toContain('(1 suggested)');
+
+    act(() => {
+      capTabBtn.click();
+    });
+
+    expect(container!.textContent).toContain('Document Parsers & Search');
+    expect(container!.textContent).toContain('XML / Sitemap Parser');
+    expect(container!.textContent).toContain('calculator');
+    expect(container!.textContent).toContain('Compute weighted shares cleanly');
+
+    const approveBtn = Array.from(container!.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Approve'
+    ) as HTMLButtonElement;
+    expect(approveBtn).toBeTruthy();
+
+    await act(async () => {
+      approveBtn.click();
+      await Promise.resolve();
+    });
+
+    expect(mocks.sendMessageMock).toHaveBeenCalledWith({
+      type: 'RESPOND_TOOL_SUGGESTION',
+      suggestionId: 'sug-calc',
+      action: 'approve'
+    });
   });
 });

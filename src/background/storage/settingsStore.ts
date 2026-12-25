@@ -147,44 +147,43 @@ export async function saveSettings(input: Partial<AgentSettings>): Promise<Agent
     ? input.provider
     : current.provider;
   const descriptor = getProviderDescriptor(nextProvider);
-
-  const mergedConfigs: Partial<Record<LLMProviderId, ProviderConfigEntry>> = {
-    ...(current.providerConfigs ?? {}),
-    ...(input.providerConfigs ? sanitizeProviderConfigs(input.providerConfigs) : {})
-  };
-
-  const prevForTarget = mergedConfigs[nextProvider];
   const switchingProvider = nextProvider !== current.provider;
 
   const invokeUrl =
     typeof input.invokeUrl === 'string' && input.invokeUrl.trim()
       ? input.invokeUrl.trim()
       : switchingProvider
-        ? prevForTarget?.invokeUrl || descriptor.defaultInvokeUrl
+        ? descriptor.defaultInvokeUrl
         : current.invokeUrl;
 
   const model =
     typeof input.model === 'string' && input.model.trim()
       ? input.model.trim()
       : switchingProvider
-        ? prevForTarget?.model || descriptor.defaultModel
+        ? descriptor.defaultModel
         : current.model;
 
   const apiKey =
     typeof input.apiKey === 'string'
       ? input.apiKey.trim()
       : switchingProvider
-        ? prevForTarget?.apiKey || ''
+        ? ''
         : current.apiKey;
 
-  mergedConfigs[nextProvider] = { invokeUrl, model, apiKey };
+  // Purge stale or deleted provider configs: only persist the currently active provider's
+  // credentials when present, removing any previously stored entries for other/old providers.
+  const activeConfigs: Partial<Record<LLMProviderId, ProviderConfigEntry>> = apiKey
+    ? {
+        [nextProvider]: { invokeUrl, model, apiKey }
+      }
+    : {};
 
   const next: AgentSettings = {
     provider: nextProvider,
     invokeUrl,
     model,
     apiKey,
-    providerConfigs: mergedConfigs,
+    providerConfigs: activeConfigs,
     maxSteps: clampInt(input.maxSteps, 2, 25, current.maxSteps),
     maxCrawlPages: clampInt(input.maxCrawlPages, 1, 25, current.maxCrawlPages),
     temperature: clampFloat(input.temperature, 0, 2, current.temperature),

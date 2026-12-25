@@ -15,6 +15,9 @@ import {
   highlightsAtom,
   hoverExpandSelector,
   mainViewAtom,
+  tvPosAtom,
+  tvRelInCardAtom,
+  tvWidgetStatusSelector,
   type HighlightRect
 } from './state.js';
 import {
@@ -72,6 +75,9 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
   const [expanded, setExpandedState] = useRecoilState(expandedAtom);
   const [cardSize, setCardSize] = useRecoilState(cardSizeAtom);
   const [cardPos, setCardPos] = useRecoilState(cardPosAtom);
+  const [tvPos, setTvPos] = useRecoilState(tvPosAtom);
+  const [tvRelInCard, setTvRelInCard] = useRecoilState(tvRelInCardAtom);
+  const { crtSize } = useRecoilValue(tvWidgetStatusSelector);
   const setHighlights = useSetRecoilState(highlightsAtom);
   const hoverExpand = useRecoilValue(hoverExpandSelector);
   const mainView = useRecoilValue(mainViewAtom);
@@ -87,10 +93,55 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
   sizeRef.current = cardSize;
   const posRef = useRef(cardPos);
   posRef.current = cardPos;
+  const tvPosRef = useRef(tvPos);
+  tvPosRef.current = tvPos;
+  const tvRelRef = useRef(tvRelInCard);
+  tvRelRef.current = tvRelInCard;
+  const crtSizeRef = useRef(crtSize);
+  crtSizeRef.current = crtSize;
   const hoverExpandRef = useRef(hoverExpand);
   hoverExpandRef.current = hoverExpand;
   const mainViewRef = useRef(mainView);
   mainViewRef.current = mainView;
+
+  const getApproxTvSize = useCallback(() => {
+    const tvEl = anchorElRef.current?.querySelector('.wg-tv-btn');
+    const r = tvEl?.getBoundingClientRect();
+    const w = r && r.width > 0 ? r.width : crtSizeRef.current || 72;
+    const h = r && r.height > 0 ? r.height : Math.round(w * 1.11);
+    return { w, h };
+  }, []);
+
+  const computeCardPosFromTv = useCallback(
+    (
+      tvLeft: number,
+      tvTop: number,
+      relOverride?: { dx: number; dy: number } | null
+    ): { x: number; y: number } => {
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      const cardW = Math.round(
+        clamp(sizeRef.current.width, MIN_CARD_W, Math.max(MIN_CARD_W, vw - 20))
+      );
+      const cardH = Math.round(
+        clamp(sizeRef.current.height, MIN_CARD_H, Math.max(MIN_CARD_H, vh - 20))
+      );
+      const { w: tvW, h: tvH } = getApproxTvSize();
+      const rel = relOverride ?? tvRelRef.current ?? {
+        dx: cardW - tvW / 2,
+        dy: cardH - tvH / 2
+      };
+      const tvCenterX = tvLeft + tvW / 2;
+      const tvCenterY = tvTop + tvH / 2;
+      const maxCardX = Math.max(10, vw - cardW - 10);
+      const maxCardY = Math.max(10, vh - cardH - 10);
+      return {
+        x: Math.round(clamp(tvCenterX - rel.dx, 10, maxCardX)),
+        y: Math.round(clamp(tvCenterY - rel.dy, 10, maxCardY))
+      };
+    },
+    [getApproxTvSize]
+  );
 
   const isDraggingRef = useRef(false);
   const isResizingRef = useRef(false);
@@ -210,6 +261,7 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
     startY: number;
     originLeft: number;
     originTop: number;
+    pendingRelOffset: { dx: number; dy: number } | null;
     moved: boolean;
     lastX: number | null;
     lastY: number | null;
@@ -220,6 +272,7 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
     startY: 0,
     originLeft: 0,
     originTop: 0,
+    pendingRelOffset: null,
     moved: false,
     lastX: null,
     lastY: null
@@ -229,14 +282,57 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
     (e: PointerEvent<HTMLElement>, source: 'widget' | 'header') => {
       const anchor = anchorElRef.current;
       if (!anchor) return;
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      const cardRect = cardElRef.current?.getBoundingClientRect();
       const rect = anchor.getBoundingClientRect();
+      const effCardW =
+        cardRect && cardRect.width > 0
+          ? cardRect.width
+          : clamp(sizeRef.current.width, MIN_CARD_W, Math.max(MIN_CARD_W, vw - 20));
+      const effCardH =
+        cardRect && cardRect.height > 0
+          ? cardRect.height
+          : clamp(sizeRef.current.height, MIN_CARD_H, Math.max(MIN_CARD_H, vh - 20));
+      const effCardLeft =
+        cardRect && cardRect.width > 0
+          ? cardRect.left
+          : posRef.current.x ?? Math.max(10, vw - effCardW - 20);
+      const effCardTop =
+        cardRect && cardRect.height > 0
+          ? cardRect.top
+          : posRef.current.y ?? Math.max(10, vh - effCardH - 20);
+
+      const pendingRelOffset =
+        source === 'header'
+          ? {
+              dx: clamp(e.clientX - effCardLeft, 12, Math.max(12, effCardW - 12)),
+              dy: clamp(e.clientY - effCardTop, 10, Math.max(10, effCardH - 10))
+            }
+          : tvRelRef.current;
+
+      const { w: fallbackTvW, h: fallbackTvH } = getApproxTvSize();
+      const originLeft =
+        rect.width > 0
+          ? rect.left
+          : source === 'widget'
+            ? tvPosRef.current.x ?? Math.max(10, vw - fallbackTvW - 20)
+            : effCardLeft;
+      const originTop =
+        rect.height > 0
+          ? rect.top
+          : source === 'widget'
+            ? tvPosRef.current.y ?? Math.max(10, vh - fallbackTvH - 20)
+            : effCardTop;
+
       anchorDragRef.current = {
         pointerId: e.pointerId,
         source,
         startX: e.clientX,
         startY: e.clientY,
-        originLeft: rect.left,
-        originTop: rect.top,
+        originLeft,
+        originTop,
+        pendingRelOffset,
         moved: false,
         lastX: null,
         lastY: null
@@ -252,7 +348,7 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
       }
       setIsDragging(true);
     },
-    [clearTimers]
+    [clearTimers, getApproxTvSize]
   );
 
   const handleAnchorPointerMove = (e: PointerEvent<HTMLDivElement>) => {
@@ -267,14 +363,20 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
       st.moved = true;
 
       // If hoverExpand opened the card and the user grabs the card to reposition,
-      // collapse back to the CRT TV icon right under the cursor for smooth placement.
+      // record the cursor's offset inside the card and collapse back to the CRT TV icon
+      // right under the cursor so re-expanding restores the exact grab alignment.
       if (st.source === 'header' && hoverExpandRef.current && expandedRef.current) {
         pointerInCardRef.current = false;
         clearTimers();
+        if (st.pendingRelOffset) {
+          tvRelRef.current = st.pendingRelOffset;
+          setTvRelInCard(st.pendingRelOffset);
+        }
         flushSync(() => setExpandedState(false));
         const tvRect = anchor.getBoundingClientRect();
-        const tvW = tvRect.width || 72;
-        const tvH = tvRect.height || 80;
+        const approx = getApproxTvSize();
+        const tvW = tvRect.width > 0 ? tvRect.width : approx.w;
+        const tvH = tvRect.height > 0 ? tvRect.height : approx.h;
         const maxX = Math.max(10, (window.innerWidth || 1280) - tvW - 10);
         const maxY = Math.max(10, (window.innerHeight || 800) - tvH - 10);
         st.originLeft = Math.round(clamp(e.clientX - tvW / 2, 10, maxX));
@@ -293,8 +395,13 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
     if (!st.moved) return;
 
     const rect = anchor.getBoundingClientRect();
-    const maxX = Math.max(10, (window.innerWidth || 1280) - rect.width - 10);
-    const maxY = Math.max(10, (window.innerHeight || 800) - rect.height - 10);
+    const { w: fallbackW, h: fallbackH } = expandedRef.current
+      ? { w: sizeRef.current.width, h: sizeRef.current.height }
+      : getApproxTvSize();
+    const effW = rect.width > 0 ? rect.width : fallbackW;
+    const effH = rect.height > 0 ? rect.height : fallbackH;
+    const maxX = Math.max(10, (window.innerWidth || 1280) - effW - 10);
+    const maxY = Math.max(10, (window.innerHeight || 800) - effH - 10);
     const nextX = Math.round(clamp(st.originLeft + (e.clientX - st.startX), 10, maxX));
     const nextY = Math.round(clamp(st.originTop + (e.clientY - st.startY), 10, maxY));
     st.lastX = nextX;
@@ -322,14 +429,43 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
     const moved = st.moved;
     const lastX = st.lastX;
     const lastY = st.lastY;
+    const relOffset = st.pendingRelOffset;
 
     st.pointerId = null;
     st.source = null;
+    st.pendingRelOffset = null;
     isDraggingRef.current = false;
     setIsDragging(false);
 
     if (moved && lastX !== null && lastY !== null) {
-      setCardPos({ x: lastX, y: lastY });
+      if (expandedRef.current) {
+        // Dragged open card without collapsing: anchor card at (lastX, lastY)
+        // and sync collapsed TV icon using the grab/relative offset.
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 800;
+        const cardW = clamp(sizeRef.current.width, MIN_CARD_W, Math.max(MIN_CARD_W, vw - 20));
+        const cardH = clamp(sizeRef.current.height, MIN_CARD_H, Math.max(MIN_CARD_H, vh - 20));
+        const { w: tvW, h: tvH } = getApproxTvSize();
+        const activeRel = relOffset ?? tvRelRef.current ?? {
+          dx: cardW - tvW / 2,
+          dy: cardH - tvH / 2
+        };
+        setTvRelInCard(activeRel);
+        setCardPos({ x: lastX, y: lastY });
+        setTvPos({
+          x: Math.round(clamp(lastX + activeRel.dx - tvW / 2, 10, Math.max(10, vw - tvW - 10))),
+          y: Math.round(clamp(lastY + activeRel.dy - tvH / 2, 10, Math.max(10, vh - tvH - 10)))
+        });
+      } else {
+        // Dropped as collapsed TV widget (either directly or after hover-collapse):
+        // preserve TV icon position AND align cardPos so expanding restores the exact
+        // relative offset where the card/TV was grabbed.
+        if (relOffset) {
+          setTvRelInCard(relOffset);
+        }
+        setTvPos({ x: lastX, y: lastY });
+        setCardPos(computeCardPosFromTv(lastX, lastY, relOffset));
+      }
     } else if (!moved && source === 'widget') {
       setExpanded(true, true);
     }
@@ -584,10 +720,11 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
   const clampedWidth = Math.round(clamp(cardSize.width, MIN_CARD_W, maxW));
   const clampedHeight = Math.round(clamp(cardSize.height, MIN_CARD_H, maxH));
 
+  const activeAnchorCoords = expanded ? cardPos : (tvPos.x !== null && tvPos.y !== null ? tvPos : cardPos);
   const anchorStyle: CSSProperties =
-    cardPos.x === null || cardPos.y === null
+    activeAnchorCoords.x === null || activeAnchorCoords.y === null
       ? { right: '20px', bottom: '20px' }
-      : { left: `${cardPos.x}px`, top: `${cardPos.y}px` };
+      : { left: `${activeAnchorCoords.x}px`, top: `${activeAnchorCoords.y}px` };
 
   const handleCollapse = useCallback(() => setExpanded(false), [setExpanded]);
 

@@ -16,17 +16,20 @@ import {
   type LLMProviderId
 } from '../shared/llmProviders.js';
 import type {
+  CapabilitiesResponse,
   ExportSessionsResponse,
   GraphSummaryResponse,
   SessionsListResponse
 } from '../shared/messages.js';
 import type { AgentSettings, ReasoningEffort } from '../shared/types.js';
 import {
+  capabilitiesStateAtom,
   editingOptionsSessionIdAtom,
   exportStatusAtom,
   filteredOptionsSessionsSelector,
   graphSummaryAtom,
   memorySummarySelector,
+  optionsTabAtom,
   saveStatusAtom,
   sessionSearchAtom,
   sessionsStateAtom,
@@ -115,25 +118,14 @@ function SettingsSection() {
 
   const handleProviderChange = (nextProvider: LLMProviderId) => {
     const nextDescriptor = getProviderDescriptor(nextProvider);
-    setForm((prev) => {
-      const updatedConfigs = {
-        ...(prev.providerConfigs ?? {}),
-        [prev.provider]: {
-          invokeUrl: prev.invokeUrl.trim() || getProviderDescriptor(prev.provider).defaultInvokeUrl,
-          model: prev.model.trim() || getProviderDescriptor(prev.provider).defaultModel,
-          apiKey: prev.apiKey.trim()
-        }
-      };
-      const storedTarget = updatedConfigs[nextProvider];
-      return {
-        ...prev,
-        provider: nextProvider,
-        invokeUrl: storedTarget?.invokeUrl || nextDescriptor.defaultInvokeUrl,
-        model: storedTarget?.model || nextDescriptor.defaultModel,
-        apiKey: storedTarget?.apiKey ?? '',
-        providerConfigs: updatedConfigs
-      };
-    });
+    setForm((prev) => ({
+      ...prev,
+      provider: nextProvider,
+      invokeUrl: nextDescriptor.defaultInvokeUrl,
+      model: nextDescriptor.defaultModel,
+      apiKey: '',
+      providerConfigs: {}
+    }));
   };
 
   const handleSubmit = (e: FormEvent) => {
@@ -149,15 +141,15 @@ function SettingsSection() {
       invokeUrl,
       model,
       apiKey,
-      providerConfigs: {
-        ...(form.providerConfigs ?? {}),
-        [form.provider]: { invokeUrl, model, apiKey }
-      },
+      providerConfigs: apiKey
+        ? {
+            [form.provider]: { invokeUrl, model, apiKey }
+          }
+        : {},
       maxTokens: Number(form.maxTokens) || 2048,
-      maxSteps: Number(form.maxSteps) || 8,
+      maxSteps: Number(form.maxSteps) || 16,
       maxCrawlPages: Number(form.maxCrawlPages) || 10,
       crtSize: Number(form.crtSize) || 72
-      
     };
 
     void browser.runtime
@@ -593,10 +585,145 @@ function MemorySection({ onReloadGraph }: { onReloadGraph: () => Promise<void> }
   );
 }
 
+function CapabilitiesSection({
+  onReload
+}: {
+  onReload: () => Promise<void>;
+}) {
+  const { toolFamilies, parsers, skills, suggestions } =
+    useRecoilValue(capabilitiesStateAtom);
+
+  const respondSuggestion = (
+    suggestionId: string,
+    action: 'approve' | 'dismiss' | 'delete'
+  ) => {
+    void browser.runtime
+      .sendMessage({ type: 'RESPOND_TOOL_SUGGESTION', suggestionId, action })
+      .then(() => onReload());
+  };
+
+  return (
+    <div className="cap-columns">
+      <section className="card">
+        <div className="head-row">
+          <h2>Capabilities</h2>
+          <button type="button" className="btn" onClick={() => void onReload()}>
+            Refresh
+          </button>
+        </div>
+
+        <div className="stats-bar">
+          {`FAMILIES ${toolFamilies.length} · PARSERS ${parsers.length} · SKILLS ${skills.length}`}
+        </div>
+
+        <div className="knowledge-list">
+          {toolFamilies.map((fam) => (
+            <div key={fam.id} className="k-card">
+              <div className="k-title">{fam.name}</div>
+              <div className="k-url">{fam.description}</div>
+              <div style={{ marginTop: '8px', display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                {fam.tools.map((t) => (
+                  <span key={t.name} className="cap-pill" title={t.description}>
+                    {t.name}
+                  </span>
+                ))}
+              </div>
+            </div>
+          ))}
+
+          {parsers.length > 0 && (
+            <div className="k-card">
+              <div className="k-title">Document Parsers (IPageParser)</div>
+              {parsers.map((p) => (
+                <div key={p.id} style={{ marginTop: '6px' }}>
+                  <span className="cap-pill">{p.name}</span>
+                  <span className="k-url">
+                    [{p.supportedKinds.join(', ')}] — {p.description}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {skills.length > 0 && (
+            <div className="k-card">
+              <div className="k-title">Skills & Tool-Strategies</div>
+              {skills.map((sk) => (
+                <div key={sk.id} style={{ marginTop: '6px' }}>
+                  <span className="cap-pill">{sk.source}</span>
+                  <span style={{ color: '#eceef1', fontSize: '12px' }}>{sk.name}</span>
+                  <div className="k-url">
+                    {sk.toolSequence.map((s) => s.tool).join(' → ')}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
+
+      <section className="card">
+        <div className="head-row">
+          <h2>Suggested Tools</h2>
+          <span className="status">{`${suggestions.length} pending/saved`}</span>
+        </div>
+
+        <div className="knowledge-list">
+          {suggestions.length === 0 ? (
+            <div style={{ color: '#7c828c' }}>
+              No tool suggestions yet. Agent proposes missing capabilities (e.g. calculator, pdf_parser) here via suggest_tool.
+            </div>
+          ) : (
+            suggestions.map((sug) => (
+              <div key={sug.id} className="k-card">
+                <div className="k-head">
+                  <div>
+                    <div className="k-title">
+                      {sug.name}{' '}
+                      <span className="cap-pill">{sug.category}</span>
+                      <span className="cap-pill">{sug.status}</span>
+                    </div>
+                    <div className="k-url">{`Requested ${sug.requestCount}x`}</div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    {sug.status !== 'approved' && (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => respondSuggestion(sug.id, 'approve')}
+                      >
+                        Approve
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn danger"
+                      onClick={() => respondSuggestion(sug.id, 'delete')}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+                <p className="k-summary">{sug.reason}</p>
+                {sug.sampleUseCase && (
+                  <div className="k-url">{`Use: ${sug.sampleUseCase}`}</div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
+
 export function OptionsApp() {
+  const [activeTab, setActiveTab] = useRecoilState(optionsTabAtom);
   const setSettingsForm = useSetRecoilState(settingsFormAtom);
   const setSessionsState = useSetRecoilState(sessionsStateAtom);
   const setGraphSummary = useSetRecoilState(graphSummaryAtom);
+  const setCapabilities = useSetRecoilState(capabilitiesStateAtom);
+  const capabilities = useRecoilValue(capabilitiesStateAtom);
 
   const loadSettings = useCallback(async () => {
     const settings = (await browser.runtime.sendMessage({
@@ -633,26 +760,72 @@ export function OptionsApp() {
     }
   }, [setSessionsState]);
 
+  const loadCapabilities = useCallback(async () => {
+    const res = (await browser.runtime.sendMessage({
+      type: 'GET_CAPABILITIES'
+    })) as CapabilitiesResponse | undefined;
+    if (res?.ok) {
+      setCapabilities({
+        toolFamilies: res.toolFamilies ?? [],
+        parsers: res.parsers ?? [],
+        skills: res.skills ?? [],
+        suggestions: res.suggestions ?? []
+      });
+    }
+  }, [setCapabilities]);
+
   const reloadAllData = useCallback(async () => {
-    await Promise.all([loadGraphSummary(), loadSessions()]);
-  }, [loadGraphSummary, loadSessions]);
+    await Promise.all([loadGraphSummary(), loadSessions(), loadCapabilities()]);
+  }, [loadGraphSummary, loadSessions, loadCapabilities]);
 
   const { runExport } = useExportRunner();
 
   useEffect(() => {
-    void Promise.all([loadSettings(), loadGraphSummary(), loadSessions()]);
+    void Promise.all([
+      loadSettings(),
+      loadGraphSummary(),
+      loadSessions(),
+      loadCapabilities()
+    ]);
     const params = new URLSearchParams(window.location.search);
     const exportTarget = params.get('exportSession');
     if (exportTarget) {
       void runExport(exportTarget === 'all' ? undefined : exportTarget);
     }
-  }, [loadSettings, loadGraphSummary, loadSessions, runExport]);
+  }, [loadSettings, loadGraphSummary, loadSessions, loadCapabilities, runExport]);
 
   return (
     <main className="container">
-      <SettingsSection />
-      <SessionsSection onReloadSessions={loadSessions} />
-      <MemorySection onReloadGraph={reloadAllData} />
+      <nav className="nav-tabs" aria-label="Options sections">
+        <button
+          type="button"
+          className={`nav-tab${activeTab === 'deck' ? ' active' : ''}`}
+          onClick={() => setActiveTab('deck')}
+        >
+          Deck
+        </button>
+        <button
+          type="button"
+          className={`nav-tab${activeTab === 'capabilities' ? ' active' : ''}`}
+          onClick={() => setActiveTab('capabilities')}
+        >
+          {`Capabilities${
+            capabilities.suggestions.length > 0
+              ? ` (${capabilities.suggestions.length} suggested)`
+              : ''
+          }`}
+        </button>
+      </nav>
+
+      {activeTab === 'deck' ? (
+        <>
+          <SettingsSection />
+          <SessionsSection onReloadSessions={loadSessions} />
+          <MemorySection onReloadGraph={reloadAllData} />
+        </>
+      ) : (
+        <CapabilitiesSection onReload={loadCapabilities} />
+      )}
     </main>
   );
 }

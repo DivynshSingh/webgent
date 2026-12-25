@@ -208,6 +208,60 @@ export interface ToolStrategyStep {
   argsHint?: Record<string, unknown>;
 }
 
+export interface ToolSuggestion {
+  schemaVersion: typeof SCHEMA_VERSION;
+  id: string;
+  name: string;
+  category: string;
+  reason: string;
+  sampleUseCase?: string;
+  status: 'suggested' | 'approved' | 'dismissed';
+  requestCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ToolFamilyDescriptor {
+  id: string;
+  name: string;
+  description: string;
+  tools: Array<{ name: string; description: string }>;
+}
+
+export interface ParserCapabilityDescriptor {
+  id: string;
+  name: string;
+  supportedKinds: string[];
+  description: string;
+}
+
+export interface LlmApiRequestLog {
+  sentAt: string;
+  timestamp: number;
+  time: string;
+  wordCount: number;
+  data: Record<string, unknown>;
+}
+
+export interface LlmApiResponseLog {
+  receivedAt: string;
+  timestamp: number;
+  time: string;
+  wordCount: number;
+  data: Record<string, unknown>;
+}
+
+export interface LlmApiExchangeRecord {
+  schemaVersion: typeof SCHEMA_VERSION;
+  exchangeId: string;
+  step?: number;
+  provider: LLMProviderId;
+  model: string;
+  durationMs: number;
+  'llm api req': LlmApiRequestLog;
+  'llm api resp': LlmApiResponseLog;
+}
+
 export interface ToolStrategy {
   schemaVersion: typeof SCHEMA_VERSION;
   id: string;
@@ -345,6 +399,9 @@ export interface TraceEvent {
   step?: number;
   model?: string;
   latencyMs?: number;
+  inWordCount?: number;
+  outWordCount?: number;
+  llmExchange?: LlmApiExchangeRecord;
   pageScan?: TimeSpan;
   llm?: TimeSpan;
   text?: string;
@@ -377,6 +434,7 @@ export interface AgentSessionRecord {
   planTree: PlanNode[];
   pageContexts: AgentPageContext[];
   traceLog: TraceEvent[];
+  llmApiUsage?: LlmApiExchangeRecord[];
   actionsLedger?: AgentActionRecord[];
 }
 

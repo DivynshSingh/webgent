@@ -55,6 +55,19 @@ export const cardPosAtom = atom<{ x: number | null; y: number | null }>({
   }
 });
 
+export const tvPosAtom = atom<{ x: number | null; y: number | null }>({
+  key: 'webgent/tvPos',
+  default: {
+    x: null,
+    y: null
+  }
+});
+
+export const tvRelInCardAtom = atom<{ dx: number; dy: number } | null>({
+  key: 'webgent/tvRelInCard',
+  default: null
+});
+
 export const sidePanelOpenAtom = atom<boolean>({
   key: 'webgent/sidePanelOpen',
   default: false
@@ -302,6 +315,45 @@ export const tabSharingPartitionedSelector = selector<{
   }
 });
 
+export function countPlanProgress(nodes: PlanNode[]): {
+  total: number;
+  current: number;
+} {
+  const leaves: PlanNode[] = [];
+  const collect = (list: PlanNode[]) => {
+    for (const n of list) {
+      if (n.subtasks.length > 0) {
+        collect(n.subtasks);
+      } else {
+        leaves.push(n);
+      }
+    }
+  };
+  collect(nodes);
+  if (leaves.length === 0) return { total: 0, current: 0 };
+
+  const activeIdx = leaves.findIndex(
+    (n) => n.status === 'in_progress' || n.status === 'blocked_on_user'
+  );
+  if (activeIdx >= 0) {
+    return { total: leaves.length, current: activeIdx + 1 };
+  }
+  const doneCount = leaves.filter((n) => n.status === 'completed').length;
+  return {
+    total: leaves.length,
+    current: Math.min(leaves.length, Math.max(1, doneCount))
+  };
+}
+
+export const isWaitingForReplySelector = selector<boolean>({
+  key: 'webgent/isWaitingForReply',
+  get: ({ get }) => {
+    const running = get(isRunningSelector);
+    const hasPendingSend = get(optimisticMessagesAtom).length > 0;
+    return running || hasPendingSend;
+  }
+});
+
 export const headerStatusSelector = selector<{
   configured: boolean;
   activeSessionId: string | undefined;
@@ -350,10 +402,13 @@ export const headerStatusSelector = selector<{
       : settings.model;
 
     const sharedTabs = snapshot.sharedTabCount ?? 0;
+    const planProg = countPlanProgress(snapshot.planTree);
     const statusText = exportNotice
       ? exportNotice
       : runState.running
-        ? `${runState.phase} ${runState.step}/${runState.maxSteps}`
+        ? planProg.total > 0
+          ? `${runState.phase} ${planProg.current}/${planProg.total}`
+          : `${runState.phase} ${runState.step}`
         : hasPendingSend
           ? 'SEND...'
           : `TABS ${sharedTabs}/${snapshot.openTabCount}`;

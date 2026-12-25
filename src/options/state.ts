@@ -7,7 +7,11 @@ import type {
   AgentSessionMeta,
   AgentSettings,
   BrowserStateGraph,
-  PageKnowledge
+  PageKnowledge,
+  ParserCapabilityDescriptor,
+  ToolFamilyDescriptor,
+  ToolStrategy,
+  ToolSuggestion
 } from '../shared/types.js';
 
 const DEFAULT_PROVIDER = getProviderDescriptor(DEFAULT_PROVIDER_ID);
@@ -70,6 +74,26 @@ export const editingOptionsSessionIdAtom = atom<string | null>({
 export const graphSummaryAtom = atom<BrowserStateGraph | null>({
   key: 'webgent-options/graphSummary',
   default: null
+});
+
+export const optionsTabAtom = atom<'deck' | 'capabilities'>({
+  key: 'webgent-options/activeTab',
+  default: 'deck'
+});
+
+export const capabilitiesStateAtom = atom<{
+  toolFamilies: ToolFamilyDescriptor[];
+  parsers: ParserCapabilityDescriptor[];
+  skills: ToolStrategy[];
+  suggestions: ToolSuggestion[];
+}>({
+  key: 'webgent-options/capabilities',
+  default: {
+    toolFamilies: [],
+    parsers: [],
+    skills: [],
+    suggestions: []
+  }
 });
 
 export const filteredOptionsSessionsSelector = selector<{

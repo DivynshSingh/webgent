@@ -13,6 +13,7 @@ import {
   expandedStepMsgIdsAtom,
   headerStatusSelector,
   isRunningSelector,
+  isWaitingForReplySelector,
   knowledgePreviewAtom,
   liveStepsSelector,
   mainViewAtom,
@@ -353,6 +354,7 @@ const MessageList = memo(function MessageList({
   shadowRootRef: RefObject<ShadowRoot | null>;
 }) {
   const messages = useRecoilValue(chatMessagesSelector);
+  const waitingForReply = useRecoilValue(isWaitingForReplySelector);
   const showSteps = useRecoilValue(showStepsSelector);
   const emptyCue = useRecoilValue(activeEmptyCueAtom);
   const expandedStepIdsList = useRecoilValue(expandedStepMsgIdsAtom);
@@ -368,7 +370,7 @@ const MessageList = memo(function MessageList({
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages]);
+  }, [messages, waitingForReply]);
 
   const handleToggleSteps = useCallback(
     (id: string) => actions.toggleMessageSteps(id),
@@ -388,20 +390,36 @@ const MessageList = memo(function MessageList({
 
   return (
     <div ref={messagesElRef} className="wg-messages">
-      {messages.length === 0 ? (
+      {messages.length === 0 && !waitingForReply ? (
         <div className="wg-empty">{emptyCue}</div>
       ) : (
-        messages.map((msg) => (
-          <MessageItem
-            key={msg.id}
-            msg={msg}
-            defaultStepsOpen={showSteps}
-            isExpandedOverride={expandedStepIds.has(msg.id)}
-            isCollapsedOverride={collapsedStepIds.has(msg.id)}
-            onToggleSteps={handleToggleSteps}
-            onRespondSkillTip={handleRespondSkillTip}
-          />
-        ))
+        <>
+          {messages.map((msg) => (
+            <MessageItem
+              key={msg.id}
+              msg={msg}
+              defaultStepsOpen={showSteps}
+              isExpandedOverride={expandedStepIds.has(msg.id)}
+              isCollapsedOverride={collapsedStepIds.has(msg.id)}
+              onToggleSteps={handleToggleSteps}
+              onRespondSkillTip={handleRespondSkillTip}
+            />
+          ))}
+          {waitingForReply && (
+            <div
+              className="wg-msg assistant wg-waiting-msg"
+              data-testid="wg-waiting-loader"
+              aria-live="polite"
+            >
+              <span className="wg-loader-wave" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+              <span className="wg-waiting-label">~...~</span>
+            </div>
+          )}
+        </>
       )}
     </div>
   );

@@ -1236,4 +1236,53 @@ ${CRT_TV_STYLES}
 .wg-tab-group-body.hidden {
   display: none;
 }
+
+@keyframes wg-dot-wave {
+  0%, 80%, 100% {
+    transform: translateY(0);
+    opacity: 0.35;
+  }
+  40% {
+    transform: translateY(-3px);
+    opacity: 1;
+  }
+}
+
+.wg-waiting-msg {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  color: #84cc9e;
+  border-color: #2f3b35;
+}
+
+.wg-loader-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.wg-loader-wave > span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #84cc9e;
+  box-shadow: 0 0 6px rgba(132, 204, 158, 0.55);
+  animation: wg-dot-wave 1.1s ease-in-out infinite;
+}
+
+.wg-loader-wave > span:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.wg-loader-wave > span:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+.wg-waiting-label {
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  color: #8c969f;
+}
 `;

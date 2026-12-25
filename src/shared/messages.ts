@@ -7,8 +7,12 @@ import type {
   CompressedDomGraph,
   DomContentBlock,
   PageKnowledge,
+  ParserCapabilityDescriptor,
   SessionArchiveExport,
   SharedTabEntry,
+  ToolFamilyDescriptor,
+  ToolStrategy,
+  ToolSuggestion,
   UiSnapshot
 } from './types.js';
 
@@ -69,7 +73,13 @@ export type OptionsToBgMessage =
   | { type: 'EXPORT_SESSIONS_OPT'; sessionId?: string }
   | { type: 'FLUSH_SESSIONS_OPT' }
   | { type: 'CLEAR_ALL_KNOWLEDGE' }
-  | { type: 'DELETE_KNOWLEDGE_URL'; url: string };
+  | { type: 'DELETE_KNOWLEDGE_URL'; url: string }
+  | { type: 'GET_CAPABILITIES' }
+  | {
+      type: 'RESPOND_TOOL_SUGGESTION';
+      suggestionId: string;
+      action: 'approve' | 'dismiss' | 'delete';
+    };
 
 export type AnyRuntimeMessage =
   | ContentToBgMessage
@@ -119,6 +129,14 @@ export interface TabSharingResponse {
   ok: boolean;
   supportsTabGroups?: boolean;
   tabs: SharedTabEntry[];
+}
+
+export interface CapabilitiesResponse {
+  ok: boolean;
+  toolFamilies: ToolFamilyDescriptor[];
+  parsers: ParserCapabilityDescriptor[];
+  skills: ToolStrategy[];
+  suggestions: ToolSuggestion[];
 }
 
 export type GenericActionResponse = ActionResult;

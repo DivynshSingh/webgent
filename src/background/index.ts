@@ -12,10 +12,13 @@ import type {
   OptionsToBgMessage
 } from '../shared/messages.js';
 import { AgentCoordinator } from './agent/agentLoop.js';
+import { defaultParserRegistry } from './agent/parsers/parserRegistry.js';
+import { getToolFamilies } from './agent/toolDefinitions.js';
 import { StateGraphStore } from './graph/stateGraphStore.js';
 import { RoutedLLMClient } from './llm/providerFactory.js';
 import { SessionStore } from './sessions/sessionStore.js';
 import { SkillStore } from './skills/skillStore.js';
+import { ToolSuggestionStore } from './skills/toolSuggestionStore.js';
 import {
   getCardPrefs,
   getSettings,
@@ -27,6 +30,7 @@ import { TabManager } from './tabs/tabManager.js';
 const store = new StateGraphStore();
 const sessionStore = new SessionStore();
 const skillStore = new SkillStore();
+const toolSuggestionStore = new ToolSuggestionStore();
 const tabManager = new TabManager(store, sessionStore);
 const llmClient = new RoutedLLMClient();
 const coordinator = new AgentCoordinator(
@@ -34,7 +38,8 @@ const coordinator = new AgentCoordinator(
   tabManager,
   llmClient,
   sessionStore,
-  skillStore
+  skillStore,
+  toolSuggestionStore
 );
 
 // Hydrate initial state graph and active session allowlist whenever service worker boots
@@ -392,6 +397,29 @@ browser.runtime.onMessage.addListener((rawMsg: unknown, sender: Runtime.MessageS
         return Promise.reject(new Error('Unauthorized'));
       }
       return sessionStore.flush().then(() => ({ ok: true }));
+
+    case 'GET_CAPABILITIES':
+      if (!isPrivilegedExtensionSender(sender)) {
+        return Promise.reject(new Error('Unauthorized'));
+      }
+      return Promise.all([
+        skillStore.getAvailableStrategies(),
+        toolSuggestionStore.listSuggestions(false)
+      ]).then(([skills, suggestions]) => ({
+        ok: true,
+        toolFamilies: getToolFamilies(),
+        parsers: defaultParserRegistry.getCapabilities(),
+        skills,
+        suggestions
+      }));
+
+    case 'RESPOND_TOOL_SUGGESTION':
+      if (!isPrivilegedExtensionSender(sender)) {
+        return Promise.reject(new Error('Unauthorized'));
+      }
+      return toolSuggestionStore
+        .respond(msg.suggestionId, msg.action)
+        .then((suggestions) => ({ ok: true, suggestions }));
 
     default:
       return undefined;

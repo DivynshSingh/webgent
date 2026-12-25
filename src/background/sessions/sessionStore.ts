@@ -7,6 +7,7 @@ import {
   type AgentSessionMeta,
   type AgentSessionRecord,
   type ChatMessage,
+  type LlmApiExchangeRecord,
   type PlanNode,
   type SessionArchiveExport,
   type TraceEvent,
@@ -59,6 +60,7 @@ function toSessionMeta(session: AgentSessionRecord): AgentSessionMeta {
 export class SessionStore {
   private index: SessionsIndex | null = null;
   private activeSession: AgentSessionRecord | null = null;
+  private sessionCache = new Map<string, AgentSessionRecord>();
   private initPromise: Promise<AgentSessionRecord> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
 
@@ -113,6 +115,7 @@ export class SessionStore {
           const loaded = await this.loadSessionRecord(idx.activeSessionId);
           if (loaded) {
             this.activeSession = loaded;
+            this.sessionCache.set(loaded.sessionId, loaded);
             this.initPromise = null;
             return loaded;
           }
@@ -156,7 +159,7 @@ export class SessionStore {
           )
         : [];
 
-      return {
+      const record: AgentSessionRecord = {
         schemaVersion: SCHEMA_VERSION,
         sessionId: raw.sessionId,
         title: raw.title ?? 'Session',
@@ -169,20 +172,35 @@ export class SessionStore {
         planTree: Array.isArray(raw.planTree) ? raw.planTree : [],
         pageContexts: validContexts,
         traceLog: validTraces,
+        ...(Array.isArray(rawTyped.llmApiUsage) ? { llmApiUsage: rawTyped.llmApiUsage } : {}),
         actionsLedger: Array.isArray(rawTyped.actionsLedger)
           ? rawTyped.actionsLedger.slice(-30)
           : []
       };
+      this.sessionCache.set(record.sessionId, record);
+      return record;
     } catch {
       return null;
     }
   }
 
-  private async persistActiveSession(): Promise<void> {
-    if (!this.activeSession || !this.index) return;
-    const sessionSnap = structuredClone(this.activeSession);
-    sessionSnap.updatedAt = Date.now();
-    this.activeSession.updatedAt = sessionSnap.updatedAt;
+  private async resolveTargetSession(sessionId?: string): Promise<AgentSessionRecord> {
+    const active = await this.ensureLoaded();
+    if (!sessionId || sessionId === active.sessionId) {
+      return active;
+    }
+    const cached = this.sessionCache.get(sessionId);
+    if (cached) return cached;
+    const loaded = await this.loadSessionRecord(sessionId);
+    if (loaded) return loaded;
+    return active;
+  }
+
+  private async persistSession(record: AgentSessionRecord): Promise<void> {
+    if (!this.index) return;
+    record.updatedAt = Date.now();
+    this.sessionCache.set(record.sessionId, record);
+    const sessionSnap = structuredClone(record);
 
     const meta = toSessionMeta(sessionSnap);
     const existingIdx = this.index.sessions.findIndex(
@@ -193,7 +211,9 @@ export class SessionStore {
     } else {
       this.index.sessions.unshift(meta);
     }
-    this.index.activeSessionId = sessionSnap.sessionId;
+    if (this.activeSession?.sessionId === sessionSnap.sessionId) {
+      this.index.activeSessionId = sessionSnap.sessionId;
+    }
     const indexSnap = structuredClone(this.index);
 
     await this.enqueueWrite(async () => {
@@ -228,10 +248,12 @@ export class SessionStore {
       planTree: [],
       pageContexts: [],
       traceLog: [],
+      llmApiUsage: [],
       actionsLedger: []
     };
 
     this.activeSession = session;
+    this.sessionCache.set(sessionId, session);
     this.index.activeSessionId = sessionId;
     this.index.sessions.unshift(toSessionMeta(session));
 
@@ -256,11 +278,13 @@ export class SessionStore {
     if (this.activeSession?.sessionId === sessionId) {
       return this.activeSession;
     }
-    const loaded = await this.loadSessionRecord(sessionId);
+    const cached = this.sessionCache.get(sessionId);
+    const loaded = cached ?? (await this.loadSessionRecord(sessionId));
     if (!loaded) {
       throw new Error(`Session ${sessionId} not found.`);
     }
     this.activeSession = loaded;
+    this.sessionCache.set(sessionId, loaded);
     if (this.index) {
       this.index.activeSessionId = sessionId;
       const indexSnap = structuredClone(this.index);
@@ -271,12 +295,19 @@ export class SessionStore {
     return loaded;
   }
 
+  async getSessionRecord(sessionId: string): Promise<AgentSessionRecord | null> {
+    await this.ensureLoaded();
+    if (this.activeSession?.sessionId === sessionId) return this.activeSession;
+    return this.sessionCache.get(sessionId) ?? (await this.loadSessionRecord(sessionId));
+  }
+
   async deleteSession(sessionId: string): Promise<AgentSessionRecord> {
     await this.ensureLoaded();
     const target =
       this.activeSession?.sessionId === sessionId
         ? this.activeSession
-        : await this.loadSessionRecord(sessionId);
+        : this.sessionCache.get(sessionId) ?? (await this.loadSessionRecord(sessionId));
+    this.sessionCache.delete(sessionId);
 
     const keysToRemove = [sessionKey(sessionId)];
     const legacyArtifacts = (target as { artifactIds?: unknown } | null)?.artifactIds;
@@ -334,8 +365,8 @@ export class SessionStore {
     return this.ensureLoaded();
   }
 
-  async setSharedTabIds(tabIds: number[]): Promise<void> {
-    const session = await this.ensureLoaded();
+  async setSharedTabIds(tabIds: number[], sessionId?: string): Promise<void> {
+    const session = await this.resolveTargetSession(sessionId);
     const next = Array.from(
       new Set(tabIds.filter((id): id is number => typeof id === 'number'))
     );
@@ -344,58 +375,47 @@ export class SessionStore {
       next.every((id, idx) => id === session.sharedTabIds[idx]);
     if (same) return;
     session.sharedTabIds = next;
-    await this.persistActiveSession();
+    await this.persistSession(session);
   }
 
   async renameSession(sessionId: string, title: string): Promise<AgentSessionMeta | null> {
     const cleaned = title.replace(/\s+/g, ' ').trim();
-    const active = await this.ensureLoaded();
+    await this.ensureLoaded();
     if (!cleaned) {
       const existing = this.index?.sessions.find((s) => s.sessionId === sessionId);
       return existing ? structuredClone(existing) : null;
     }
 
     const boundedTitle = cleaned.length <= 64 ? cleaned : `${cleaned.slice(0, 61)}…`;
-    if (active.sessionId === sessionId) {
-      active.title = boundedTitle;
-      await this.persistActiveSession();
-      const updatedMeta = toSessionMeta(active);
-      return structuredClone(updatedMeta);
+    const cached =
+      this.activeSession?.sessionId === sessionId
+        ? this.activeSession
+        : this.sessionCache.get(sessionId);
+    if (cached) {
+      cached.title = boundedTitle;
+      await this.persistSession(cached);
+      return structuredClone(toSessionMeta(cached));
     }
 
     const record = await this.loadSessionRecord(sessionId);
     if (!record || !this.index) return null;
     record.title = boundedTitle;
-    record.updatedAt = Date.now();
-    const updatedMeta = toSessionMeta(record);
-
-    const existingIdx = this.index.sessions.findIndex((s) => s.sessionId === sessionId);
-    if (existingIdx >= 0) {
-      this.index.sessions[existingIdx] = updatedMeta;
-    } else {
-      this.index.sessions.push(updatedMeta);
-    }
-
-    const indexSnap = structuredClone(this.index);
-    const recordSnap = structuredClone(record);
-    await this.enqueueWrite(async () => {
-      await browser.storage.local.set({
-        [SESSIONS_INDEX_KEY]: indexSnap,
-        [sessionKey(sessionId)]: recordSnap
-      });
-    });
-
-    return structuredClone(updatedMeta);
+    await this.persistSession(record);
+    return structuredClone(toSessionMeta(record));
   }
 
-  async updateSessionTitleIfDefault(prompt: string, persist = true): Promise<void> {
-    const session = await this.ensureLoaded();
+  async updateSessionTitleIfDefault(
+    prompt: string,
+    persist = true,
+    sessionId?: string
+  ): Promise<void> {
+    const session = await this.resolveTargetSession(sessionId);
     if (/^Session \d+$/.test(session.title) && session.messages.length <= 1) {
       const cleaned = prompt.replace(/\s+/g, ' ').trim();
       if (cleaned) {
         session.title = cleaned.length <= 44 ? cleaned : `${cleaned.slice(0, 41)}…`;
         if (persist) {
-          await this.persistActiveSession();
+          await this.persistSession(session);
         }
       }
     }
@@ -405,13 +425,16 @@ export class SessionStore {
    * Stores or refreshes only the compact simplified page context understood by the agent
    * (omitting full HTML or full browser-wide graph trees).
    */
-  async upsertPageContext(input: {
-    tabId: number;
-    url: string;
-    title: string;
-    simplifiedDom: string;
-  }): Promise<void> {
-    const session = await this.ensureLoaded();
+  async upsertPageContext(
+    input: {
+      tabId: number;
+      url: string;
+      title: string;
+      simplifiedDom: string;
+    },
+    sessionId?: string
+  ): Promise<void> {
+    const session = await this.resolveTargetSession(sessionId);
     const now = Date.now();
     const entry: AgentPageContext = {
       tabId: input.tabId,
@@ -435,28 +458,44 @@ export class SessionStore {
         );
       }
     }
-    await this.persistActiveSession();
+    await this.persistSession(session);
   }
 
-  async appendTrace(input: {
-    kind: TraceEventKind;
-    time?: string;
-    startedAt?: string;
-    endedAt?: string;
-    durationMs?: number;
-    step?: number;
-    model?: string;
-    latencyMs?: number;
-    pageScan?: TimeSpan;
-    llm?: TimeSpan;
-    text?: string;
-    reasoning?: string;
-    output?: string;
-    url?: string;
-    tabId?: number;
-    toolCalls?: TraceToolCall[];
-  }): Promise<TraceEvent> {
-    const session = await this.ensureLoaded();
+  async appendLlmUsage(
+    exchange: LlmApiExchangeRecord,
+    sessionId?: string
+  ): Promise<void> {
+    const session = await this.resolveTargetSession(sessionId);
+    if (!session.llmApiUsage) session.llmApiUsage = [];
+    session.llmApiUsage.push(exchange);
+    await this.persistSession(session);
+  }
+
+  async appendTrace(
+    input: {
+      kind: TraceEventKind;
+      time?: string;
+      startedAt?: string;
+      endedAt?: string;
+      durationMs?: number;
+      step?: number;
+      model?: string;
+      latencyMs?: number;
+      inWordCount?: number;
+      outWordCount?: number;
+      llmExchange?: LlmApiExchangeRecord;
+      pageScan?: TimeSpan;
+      llm?: TimeSpan;
+      text?: string;
+      reasoning?: string;
+      output?: string;
+      url?: string;
+      tabId?: number;
+      toolCalls?: TraceToolCall[];
+    },
+    sessionId?: string
+  ): Promise<TraceEvent> {
+    const session = await this.resolveTargetSession(sessionId);
     const now = Date.now();
     const event: TraceEvent = {
       schemaVersion: SCHEMA_VERSION,
@@ -472,6 +511,9 @@ export class SessionStore {
     if (input.step !== undefined) event.step = input.step;
     if (input.model !== undefined) event.model = input.model;
     if (input.latencyMs !== undefined) event.latencyMs = input.latencyMs;
+    if (input.inWordCount !== undefined) event.inWordCount = input.inWordCount;
+    if (input.outWordCount !== undefined) event.outWordCount = input.outWordCount;
+    if (input.llmExchange !== undefined) event.llmExchange = input.llmExchange;
     if (input.pageScan !== undefined) event.pageScan = input.pageScan;
     if (input.llm !== undefined) event.llm = input.llm;
     if (input.text !== undefined) event.text = input.text;
@@ -484,29 +526,34 @@ export class SessionStore {
     }
 
     session.traceLog.push(event);
-    await this.persistActiveSession();
+    if (input.llmExchange) {
+      if (!session.llmApiUsage) session.llmApiUsage = [];
+      session.llmApiUsage.push(input.llmExchange);
+    }
+    await this.persistSession(session);
     return event;
   }
 
-  async appendMessage(msg: ChatMessage): Promise<ChatMessage> {
-    const session = await this.ensureLoaded();
+  async appendMessage(msg: ChatMessage, sessionId?: string): Promise<ChatMessage> {
+    const session = await this.resolveTargetSession(sessionId);
     if (!msg.time) {
       msg.time = formatTimeHms(msg.timestamp);
     }
     session.messages.push(msg);
-    await this.persistActiveSession();
+    await this.persistSession(session);
     return msg;
   }
 
   async updateMessageTipStatus(
     messageId: string,
-    status: 'accepted' | 'dismissed'
+    status: 'accepted' | 'dismissed',
+    sessionId?: string
   ): Promise<void> {
-    const session = await this.ensureLoaded();
+    const session = await this.resolveTargetSession(sessionId);
     const target = session.messages.find((m) => m.id === messageId);
     if (target?.tip) {
       target.tip.status = status;
-      await this.persistActiveSession();
+      await this.persistSession(session);
     }
   }
 
@@ -516,16 +563,20 @@ export class SessionStore {
     session.planTree = [];
     session.pageContexts = [];
     session.traceLog = [];
+    session.llmApiUsage = [];
     session.actionsLedger = [];
-    await this.persistActiveSession();
+    await this.persistSession(session);
   }
 
-  async recordActionLedger(entry: {
-    tool: string;
-    detail: string;
-    managedTabId?: number;
-  }): Promise<void> {
-    const session = await this.ensureLoaded();
+  async recordActionLedger(
+    entry: {
+      tool: string;
+      detail: string;
+      managedTabId?: number;
+    },
+    sessionId?: string
+  ): Promise<void> {
+    const session = await this.resolveTargetSession(sessionId);
     const now = Date.now();
     const list = session.actionsLedger ?? [];
     const item: AgentActionRecord = {
@@ -539,13 +590,13 @@ export class SessionStore {
     }
     list.push(item);
     session.actionsLedger = list.slice(-30);
-    await this.persistActiveSession();
+    await this.persistSession(session);
   }
 
-  async setPlanTree(planTree: PlanNode[]): Promise<void> {
-    const session = await this.ensureLoaded();
+  async setPlanTree(planTree: PlanNode[], sessionId?: string): Promise<void> {
+    const session = await this.resolveTargetSession(sessionId);
     session.planTree = structuredClone(planTree);
-    await this.persistActiveSession();
+    await this.persistSession(session);
   }
 
   async exportArchive(sessionId?: string): Promise<SessionArchiveExport> {
@@ -559,7 +610,9 @@ export class SessionStore {
       const record =
         this.activeSession?.sessionId === id
           ? structuredClone(this.activeSession)
-          : await this.loadSessionRecord(id);
+          : this.sessionCache.has(id)
+            ? structuredClone(this.sessionCache.get(id)!)
+            : await this.loadSessionRecord(id);
       if (!record) continue;
       bundles.push(record);
     }

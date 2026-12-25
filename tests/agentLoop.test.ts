@@ -147,6 +147,7 @@ import { StateGraphStore } from '../src/background/graph/stateGraphStore.js';
 import { NvidiaNimClient } from '../src/background/llm/nvidiaNimClient.js';
 import { SessionStore } from '../src/background/sessions/sessionStore.js';
 import { SkillStore } from '../src/background/skills/skillStore.js';
+import { ToolSuggestionStore } from '../src/background/skills/toolSuggestionStore.js';
 import { saveSettings } from '../src/background/storage/settingsStore.js';
 import { TabManager } from '../src/background/tabs/tabManager.js';
 
@@ -756,6 +757,135 @@ describe('AgentCoordinator adaptive loop, dynamic planning, skills & traces', ()
     expect(requestBodies[4]).toContain('[in_progress] Fill fields');
     expect(requestBodies[4]).toContain('Form needs Name (#10) and Email (#13).');
     expect(requestBodies[4]).toContain('Please share Name and Email to fill the form.');
+  });
+
+  it('continues running in background when user switches sessions, logs llm api usage, suggests tools, and purges dangling tabs', async () => {
+    await saveSettings({
+      provider: 'subq-savant',
+      invokeUrl: 'https://api.subq.ai/v1/chat/completions',
+      model: 'subq-savant-1.5',
+      apiKey: 'subq-test-key',
+      maxSteps: 10,
+      maxCrawlPages: 5,
+      temperature: 1,
+      topP: 1,
+      maxTokens: 2048,
+      stream: false,
+      reasoningEffort: 'high',
+      hoverExpand: false,
+      crtSize: 72,
+      showSteps: true
+    });
+
+    mocks.nextCreatedId = 300;
+    let resolveStep1Fetch!: (res: Response) => void;
+    const step1Deferred = new Promise<Response>((resolve) => {
+      resolveStep1Fetch = resolve;
+    });
+
+    let callCount = 0;
+    globalThis.fetch = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return step1Deferred;
+      }
+      if (callCount === 2) {
+        return jsonResponse({
+          tool_calls: [
+            {
+              id: 'tc-suggest',
+              function: {
+                name: 'suggest_tool',
+                arguments: JSON.stringify({
+                  name: 'calculator',
+                  category: 'math',
+                  reason: 'Exact currency summation needed'
+                })
+              }
+            }
+          ]
+        });
+      }
+      return jsonResponse({
+        content: 'Completed research across tab #300 without closing manually.'
+      });
+    }) as unknown as typeof fetch;
+
+    const store = new StateGraphStore();
+    const sessionStore = new SessionStore();
+    const skillStore = new SkillStore();
+    const suggestionStore = new ToolSuggestionStore();
+    const tabManager = new TabManager(store, sessionStore);
+    await tabManager.setTabShared(7, true);
+    const coordinator = new AgentCoordinator(
+      store,
+      tabManager,
+      new NvidiaNimClient(),
+      sessionStore,
+      skillStore,
+      suggestionStore
+    );
+
+    const session1 = await sessionStore.ensureLoaded();
+    const session2 = await sessionStore.createNewSession('Old Inspected Session');
+    await sessionStore.switchSession(session1.sessionId);
+
+    // Start task on Session 1
+    await coordinator.runTask('Open search tab and summarize', {
+      id: 7,
+      windowId: 1,
+      url: 'https://example.org/home'
+    });
+
+    // Switch to Session 2 WHILE Session 1 is awaiting LLM step 1 — must NOT kill Session 1!
+    const snapOnSession2 = await coordinator.switchSession(session2.sessionId);
+    expect(snapOnSession2.runState.running).toBe(false);
+    expect(snapOnSession2.activeSessionId).toBe(session2.sessionId);
+
+    // Let step 1 return open_tab (leaving tab #300 open) and then complete
+    resolveStep1Fetch(
+      jsonResponse({
+        tool_calls: [
+          {
+            id: 'tc-open-dangling',
+            function: {
+              name: 'open_tab',
+              arguments: JSON.stringify({ query: 'test budget crawl', keepOpen: true })
+            }
+          }
+        ]
+      })
+    );
+
+    // Wait for background run on Session 1 to finish
+    await vi.waitFor(async () => {
+      const archive = await sessionStore.exportArchive(session1.sessionId);
+      const s1 = archive.sessions[0]!;
+      expect(s1.messages.some((m) => m.role === 'assistant')).toBe(true);
+    });
+
+    // Session 2 remained completely untouched while Session 1 ran in background
+    const s2After = (await sessionStore.exportArchive(session2.sessionId)).sessions[0]!;
+    expect(s2After.messages).toHaveLength(0);
+
+    // Session 1 recorded assistant reply, llmApiUsage req/resp word counts, AND purged dangling tab #300
+    const s1After = (await sessionStore.exportArchive(session1.sessionId)).sessions[0]!;
+    expect(s1After.messages.some((m) => m.role === 'assistant')).toBe(true);
+    expect(
+      s1After.messages.some(
+        (m) => m.role === 'status' && m.text.includes('All agent-opened tabs purged')
+      )
+    ).toBe(true);
+    expect(mocks.tabs.has(300)).toBe(false);
+    expect(mocks.tabs.has(7)).toBe(true);
+
+    expect(s1After.llmApiUsage?.length).toBeGreaterThanOrEqual(3);
+    expect(s1After.llmApiUsage?.[0]?.['llm api req'].wordCount).toBeGreaterThan(0);
+    expect(s1After.llmApiUsage?.[0]?.['llm api resp'].receivedAt).toBeTruthy();
+
+    // Tool suggestion stored cleanly for Options > Capabilities
+    const suggestions = await suggestionStore.listSuggestions();
+    expect(suggestions.some((s) => s.name === 'calculator')).toBe(true);
   });
 });
 

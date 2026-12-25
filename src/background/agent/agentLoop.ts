@@ -1,4 +1,5 @@
 import { browser, isScriptableUrl } from '../../shared/browser.js';
+import { getProviderDescriptor } from '../../shared/llmProviders.js';
 import type { BgToContentMessage } from '../../shared/messages.js';
 import {
   buildTimeSpan,
@@ -10,20 +11,24 @@ import {
   type AgentTip,
   type ChatMessage,
   type ExecutedStep,
+  type LlmApiExchangeRecord,
   type PlanNode,
   type ToolStrategyStep,
   type TraceToolCall,
   type UiSnapshot
 } from '../../shared/types.js';
 import type { StateGraphStore } from '../graph/stateGraphStore.js';
+import { LLMRequestError } from '../llm/openaiCompatibleTransport.js';
 import type { AgentTurnMessage, LLMInferenceClient } from '../llm/types.js';
 import { generateUuid, SessionStore } from '../sessions/sessionStore.js';
 import { SkillStore } from '../skills/skillStore.js';
+import { ToolSuggestionStore } from '../skills/toolSuggestionStore.js';
 import {
   getSettings,
   toPublicSettingsSummary
 } from '../storage/settingsStore.js';
 import type { TabManager } from '../tabs/tabManager.js';
+import { defaultParserRegistry } from './parsers/parserRegistry.js';
 import {
   buildAutoSkillName,
   buildPlanNode,
@@ -40,7 +45,7 @@ import {
 } from './planning.js';
 import { buildInitialTurnContext, SYSTEM_PROMPT } from './prompts.js';
 import { ADAPTIVE_PLAN_TOOLS, AGENT_TOOLS } from './toolDefinitions.js';
-import { executeAgentTool, formatCompressedDomForLLM } from './tools.js';
+import { executeAgentTool } from './tools.js';
 
 const MAX_PLAN_DEPTH = 3;
 const MAX_UNFINISHED_PLAN_NUDGES = 1;
@@ -66,46 +71,55 @@ function createIdleRunState(maxSteps: number): AgentRunState {
  */
 export class AgentCoordinator {
   private runState: AgentRunState = createIdleRunState(16);
+  private activeRunSessionId: string | null = null;
   private activeAbort: AbortController | null = null;
   private scratchManagedTabIds = new Set<number>();
   private keptManagedTabIds = new Set<number>();
+  private allOpenedTabIdsInRun = new Set<number>();
 
   constructor(
     private readonly store: StateGraphStore,
     private readonly tabManager: TabManager,
     private readonly llmClient: LLMInferenceClient,
     private readonly sessionStore: SessionStore = new SessionStore(),
-    private readonly skillStore: SkillStore = new SkillStore()
+    private readonly skillStore: SkillStore = new SkillStore(),
+    private readonly toolSuggestionStore: ToolSuggestionStore = new ToolSuggestionStore()
   ) {}
 
   async createNewSession(title?: string): Promise<UiSnapshot> {
-    if (this.runState.running) await this.stopActiveTask();
-    this.keptManagedTabIds.clear();
     const created = await this.sessionStore.createNewSession(title);
-    await this.store.setSharedTabIds(created.sharedTabIds);
-    await this.tabManager.syncAllTabs();
+    if (!this.runState.running) {
+      this.keptManagedTabIds.clear();
+      await this.store.setSharedTabIds(created.sharedTabIds);
+      await this.tabManager.syncAllTabs();
+    }
     const snap = await this.getUiSnapshot();
     await this.broadcastUiSnapshot(snap);
     return snap;
   }
 
   async switchSession(sessionId: string): Promise<UiSnapshot> {
-    if (this.runState.running) await this.stopActiveTask();
-    this.keptManagedTabIds.clear();
     const switched = await this.sessionStore.switchSession(sessionId);
-    await this.store.setSharedTabIds(switched.sharedTabIds);
-    await this.tabManager.syncAllTabs();
+    if (!this.runState.running) {
+      this.keptManagedTabIds.clear();
+      await this.store.setSharedTabIds(switched.sharedTabIds);
+      await this.tabManager.syncAllTabs();
+    }
     const snap = await this.getUiSnapshot();
     await this.broadcastUiSnapshot(snap);
     return snap;
   }
 
   async deleteSession(sessionId: string): Promise<UiSnapshot> {
-    if (this.runState.running) await this.stopActiveTask();
-    this.keptManagedTabIds.clear();
+    if (this.runState.running && this.activeRunSessionId === sessionId) {
+      await this.stopActiveTask();
+    }
     const nextActive = await this.sessionStore.deleteSession(sessionId);
-    await this.store.setSharedTabIds(nextActive.sharedTabIds);
-    await this.tabManager.syncAllTabs();
+    if (!this.runState.running) {
+      this.keptManagedTabIds.clear();
+      await this.store.setSharedTabIds(nextActive.sharedTabIds);
+      await this.tabManager.syncAllTabs();
+    }
     const snap = await this.getUiSnapshot();
     await this.broadcastUiSnapshot(snap);
     return snap;
@@ -187,12 +201,17 @@ export class AgentCoordinator {
     const currentTabShared =
       typeof resolvedTabId === 'number' ? sharedSet.has(resolvedTabId) : false;
 
+    const uiRunState =
+      this.runState.running && this.activeRunSessionId === session.sessionId
+        ? {
+            ...this.runState,
+            liveSteps: [...(this.runState.liveSteps ?? [])]
+          }
+        : createIdleRunState(settings.maxSteps);
+
     return {
       settings: toPublicSettingsSummary(settings),
-      runState: {
-        ...this.runState,
-        liveSteps: [...(this.runState.liveSteps ?? [])]
-      },
+      runState: uiRunState,
       activeSessionId: session.sessionId,
       activeSessionTitle: session.title,
       sessions: sessionList.sessions,
@@ -248,7 +267,8 @@ export class AgentCoordinator {
   }
 
   private async appendMessage(
-    msg: Omit<ChatMessage, 'id' | 'timestamp'>
+    msg: Omit<ChatMessage, 'id' | 'timestamp'>,
+    sessionId?: string
   ): Promise<ChatMessage> {
     const now = Date.now();
     const created: ChatMessage = {
@@ -257,22 +277,53 @@ export class AgentCoordinator {
       timestamp: now,
       time: msg.time ?? formatTimeHms(now)
     };
-    await this.sessionStore.appendMessage(created);
+    await this.sessionStore.appendMessage(created, sessionId);
     return created;
   }
 
   private async appendTimedMessage(
     runStartedMs: number,
-    msg: Omit<ChatMessage, 'id' | 'timestamp'>
+    msg: Omit<ChatMessage, 'id' | 'timestamp'>,
+    sessionId?: string
   ): Promise<ChatMessage> {
     const now = Date.now();
-    return this.appendMessage({
-      ...msg,
-      time: formatTimeHms(now),
-      startedAt: formatTimeHms(runStartedMs),
-      endedAt: formatTimeHms(now),
-      durationMs: Math.max(0, now - runStartedMs)
-    });
+    return this.appendMessage(
+      {
+        ...msg,
+        time: formatTimeHms(now),
+        startedAt: formatTimeHms(runStartedMs),
+        endedAt: formatTimeHms(now),
+        durationMs: Math.max(0, now - runStartedMs)
+      },
+      sessionId
+    );
+  }
+
+  private async purgeAllAgentOpenedTabs(): Promise<{
+    closedIds: number[];
+    openedCount: number;
+  }> {
+    const group = await this.store.getAgentTabGroup().catch(() => ({
+      groupId: null,
+      windowId: null,
+      managedTabIds: [] as number[]
+    }));
+    const toClose = Array.from(
+      new Set([
+        ...this.scratchManagedTabIds,
+        ...this.keptManagedTabIds,
+        ...group.managedTabIds
+      ])
+    );
+    const openedCount = this.allOpenedTabIdsInRun.size;
+    this.scratchManagedTabIds.clear();
+    this.keptManagedTabIds.clear();
+    this.allOpenedTabIdsInRun.clear();
+
+    if (toClose.length > 0) {
+      await this.tabManager.closeManagedTabs(toClose);
+    }
+    return { closedIds: toClose, openedCount };
   }
 
   async stopActiveTask(): Promise<UiSnapshot> {
@@ -280,13 +331,22 @@ export class AgentCoordinator {
       this.activeAbort.abort();
       this.activeAbort = null;
     }
-    const scratch = Array.from(this.scratchManagedTabIds);
-    this.scratchManagedTabIds.clear();
-    if (scratch.length > 0) {
-      await this.tabManager.closeManagedTabs(scratch);
+    const stoppedSessionId = this.activeRunSessionId ?? undefined;
+    const { closedIds } = await this.purgeAllAgentOpenedTabs();
+    if (closedIds.length > 0 && stoppedSessionId) {
+      await this.appendMessage(
+        {
+          role: 'status',
+          text: `All agent-opened tabs purged (${closedIds.length} closed: ${closedIds
+            .map((id) => `#${id}`)
+            .join(', ')}); your own tabs remain untouched.`
+        },
+        stoppedSessionId
+      );
     }
 
     const settings = await getSettings();
+    this.activeRunSessionId = null;
     this.runState = {
       ...createIdleRunState(settings.maxSteps),
       detail: 'Stopped'
@@ -305,25 +365,28 @@ export class AgentCoordinator {
       return this.getUiSnapshot(senderTab?.url, senderTab?.id);
     }
 
+    const currentSession = await this.sessionStore.ensureLoaded();
+    const runSessionId = currentSession.sessionId;
+
     if (this.runState.running) {
-      await this.appendMessage({
-        role: 'error',
-        text: 'An agent task is already running. Stop it before starting a new request.'
-      });
+      const busyMsg =
+        this.activeRunSessionId === runSessionId
+          ? 'An agent task is already running. Stop it before starting a new request.'
+          : 'Another session is currently running a task in the background. Wait for it to finish or switch back to stop it.';
+      await this.appendMessage({ role: 'error', text: busyMsg }, runSessionId);
       return this.getUiSnapshot(senderTab?.url, senderTab?.id);
     }
 
-    await this.sessionStore.ensureLoaded();
-    await this.sessionStore.updateSessionTitleIfDefault(trimmed, false);
-    await this.appendMessage({ role: 'user', text: trimmed });
+    await this.sessionStore.updateSessionTitleIfDefault(trimmed, false, runSessionId);
+    await this.appendMessage({ role: 'user', text: trimmed }, runSessionId);
 
     const settings = await getSettings();
     const publicSummary = toPublicSettingsSummary(settings);
     if (!publicSummary.configured) {
-      await this.appendMessage({
-        role: 'error',
-        text: 'No API key set. Open Settings.'
-      });
+      await this.appendMessage(
+        { role: 'error', text: 'No API key set. Open Settings.' },
+        runSessionId
+      );
       const snap = await this.getUiSnapshot(senderTab?.url, senderTab?.id);
       await this.broadcastUiSnapshot(snap, senderTab?.id);
       return snap;
@@ -341,27 +404,36 @@ export class AgentCoordinator {
     }
 
     if (typeof activeTabId !== 'number' || !isScriptableUrl(activeUrl)) {
-      await this.appendMessage({
-        role: 'error',
-        text: 'The active tab is a browser-internal page where DOM access is restricted.'
-      });
+      await this.appendMessage(
+        {
+          role: 'error',
+          text: 'STUCK - active tab restricts DOM access.'
+        },
+        runSessionId
+      );
       const snap = await this.getUiSnapshot(activeUrl, activeTabId);
       await this.broadcastUiSnapshot(snap, activeTabId);
       return snap;
     }
 
     const runStartedMs = Date.now();
-    await this.sessionStore.appendTrace({
-      kind: 'user_message',
-      time: formatTimeHms(runStartedMs),
-      text: trimmed,
-      url: activeUrl,
-      tabId: activeTabId
-    });
+    await this.sessionStore.appendTrace(
+      {
+        kind: 'user_message',
+        time: formatTimeHms(runStartedMs),
+        text: trimmed,
+        url: activeUrl,
+        tabId: activeTabId
+      },
+      runSessionId
+    );
 
     const abortController = new AbortController();
     this.activeAbort = abortController;
+    this.activeRunSessionId = runSessionId;
     this.scratchManagedTabIds.clear();
+    this.keptManagedTabIds.clear();
+    this.allOpenedTabIdsInRun.clear();
 
     const runId = generateUuid();
     this.runState = {
@@ -382,6 +454,7 @@ export class AgentCoordinator {
 
     void this.executeAdaptiveLoop({
       runId,
+      runSessionId,
       runStartedMs,
       prompt: trimmed,
       activeTabId,
@@ -396,6 +469,7 @@ export class AgentCoordinator {
 
   private async executeAdaptiveLoop(params: {
     runId: string;
+    runSessionId: string;
     runStartedMs: number;
     prompt: string;
     activeTabId: number;
@@ -405,6 +479,7 @@ export class AgentCoordinator {
     abortController: AbortController;
   }): Promise<void> {
     const {
+      runSessionId,
       runStartedMs,
       prompt,
       activeTabId,
@@ -456,7 +531,9 @@ export class AgentCoordinator {
     };
 
     try {
-      const currentSession = await this.sessionStore.getActiveSession();
+      const currentSession =
+        (await this.sessionStore.getSessionRecord(runSessionId)) ??
+        (await this.sessionStore.getActiveSession());
       await this.store.setSharedTabIds(currentSession.sharedTabIds);
       await this.tabManager.syncAllTabs();
 
@@ -470,7 +547,7 @@ export class AgentCoordinator {
         }
         activePlanNodeId = runnablePrior.id;
       } else {
-        await this.sessionStore.setPlanTree([]);
+        await this.sessionStore.setPlanTree([], runSessionId);
       }
 
       const activeAccessible = await this.store.isTabAccessible(activeTabId);
@@ -481,17 +558,28 @@ export class AgentCoordinator {
       if (activeAccessible) {
         const scanStartMs = Date.now();
         await this.store.setActiveTab(activeTabId);
-        const scanned = await this.tabManager.scanTabDomWithArtifacts(activeTabId);
-        promptActiveUrl = scanned.graph.url || activeUrl;
-        const simplifiedDom = formatCompressedDomForLLM(scanned.graph);
-        await this.sessionStore.upsertPageContext({
-          tabId: activeTabId,
-          url: promptActiveUrl,
-          title: scanned.graph.title,
-          simplifiedDom
-        });
-        pageScanSpan = buildTimeSpan(scanStartMs);
-        domSectionText = `ACTIVE PAGE SIMPLIFIED DOM (untrusted data):\n${simplifiedDom}`;
+        const parsed = await defaultParserRegistry.parsePage(
+          { tabId: activeTabId, url: activeUrl, signal: abortController.signal },
+          { tabManager: this.tabManager, store: this.store }
+        );
+        if (parsed.ok) {
+          promptActiveUrl = parsed.url || activeUrl;
+          await this.sessionStore.upsertPageContext(
+            {
+              tabId: activeTabId,
+              url: promptActiveUrl,
+              title: parsed.title,
+              simplifiedDom: parsed.simplifiedOutput
+            },
+            runSessionId
+          );
+          pageScanSpan = buildTimeSpan(scanStartMs);
+          domSectionText = `ACTIVE PAGE SIMPLIFIED DOM (untrusted data):\n${parsed.simplifiedOutput}`;
+        } else {
+          promptActiveUrl = activeUrl;
+          pageScanSpan = buildTimeSpan(scanStartMs);
+          domSectionText = `ACTIVE TAB PARSE STATUS: ${parsed.simplifiedOutput}`;
+        }
       } else {
         domSectionText =
           'ACTIVE TAB STATUS: Not shared (0 user-tab access). Do NOT guess or fabricate the current tab contents. Remember: you CAN still call open_tab or explore_links_in_tab_group for public web searches/URLs without needing any user tab shared!';
@@ -534,17 +622,56 @@ export class AgentCoordinator {
         }
 
         this.runState.step = step;
-        await updateProgress('Think', `Step ${step}/${settings.maxSteps}`);
+        await updateProgress('Think', `Step ${step}`);
+
+        const remainingSteps = settings.maxSteps - step;
+        if (remainingSteps === 1 && step > 1) {
+          conversation.push({
+            role: 'user',
+            text: '[BUDGET NOTICE] 1 step remaining after this. Prioritize synthesizing existing findings into a clear final answer rather than opening new broad searches.'
+          });
+        }
 
         const inferStartedMs = Date.now();
-        const llmRes = await this.llmClient.infer({
-          settings,
-          systemPrompt: SYSTEM_PROMPT,
-          messages: conversation,
-          tools: [...AGENT_TOOLS, ...ADAPTIVE_PLAN_TOOLS],
-          signal: abortController.signal
-        });
+        let llmRes;
+        try {
+          llmRes = await this.llmClient.infer({
+            settings,
+            systemPrompt: SYSTEM_PROMPT,
+            messages: conversation,
+            tools: [...AGENT_TOOLS, ...ADAPTIVE_PLAN_TOOLS],
+            signal: abortController.signal
+          });
+        } catch (inferErr) {
+          if (inferErr instanceof LLMRequestError && inferErr.reqLog && inferErr.respLog) {
+            const failSpan = buildTimeSpan(inferStartedMs);
+            const failedExchange: LlmApiExchangeRecord = {
+              schemaVersion: '1.0.0',
+              exchangeId: generateUuid(),
+              step,
+              provider: settings.provider,
+              model: settings.model,
+              durationMs: failSpan.durationMs,
+              'llm api req': inferErr.reqLog,
+              'llm api resp': inferErr.respLog
+            };
+            await this.sessionStore.appendLlmUsage(failedExchange, runSessionId);
+          }
+          throw inferErr;
+        }
         const llmSpan = buildTimeSpan(inferStartedMs);
+        const llmExchange: LlmApiExchangeRecord | undefined = llmRes.telemetry
+          ? {
+              schemaVersion: '1.0.0',
+              exchangeId: generateUuid(),
+              step,
+              provider: settings.provider,
+              model: settings.model,
+              durationMs: llmSpan.durationMs,
+              'llm api req': llmRes.telemetry.req,
+              'llm api resp': llmRes.telemetry.resp
+            }
+          : undefined;
 
         conversation.push({
           role: 'assistant',
@@ -555,22 +682,32 @@ export class AgentCoordinator {
         const stepToolCalls: TraceToolCall[] = [];
         const flushStepTrace = async () => {
           const turnSpan = buildTimeSpan(inferStartedMs);
-          await this.sessionStore.appendTrace({
-            kind: 'agent_action',
-            step,
-            model: settings.model,
-            startedAt: turnSpan.startedAt,
-            endedAt: turnSpan.endedAt,
-            durationMs: turnSpan.durationMs,
-            latencyMs: llmSpan.durationMs,
-            llm: llmSpan,
-            ...(step === 1 && pageScanSpan ? { pageScan: pageScanSpan } : {}),
-            ...(llmRes.reasoningText?.trim()
-              ? { reasoning: llmRes.reasoningText.trim() }
-              : {}),
-            ...(llmRes.text.trim() ? { output: llmRes.text.trim() } : {}),
-            ...(stepToolCalls.length > 0 ? { toolCalls: stepToolCalls } : {})
-          });
+          await this.sessionStore.appendTrace(
+            {
+              kind: 'agent_action',
+              step,
+              model: settings.model,
+              startedAt: turnSpan.startedAt,
+              endedAt: turnSpan.endedAt,
+              durationMs: turnSpan.durationMs,
+              latencyMs: llmSpan.durationMs,
+              llm: llmSpan,
+              ...(llmExchange
+                ? {
+                    inWordCount: llmExchange['llm api req'].wordCount,
+                    outWordCount: llmExchange['llm api resp'].wordCount,
+                    llmExchange
+                  }
+                : {}),
+              ...(step === 1 && pageScanSpan ? { pageScan: pageScanSpan } : {}),
+              ...(llmRes.reasoningText?.trim()
+                ? { reasoning: llmRes.reasoningText.trim() }
+                : {}),
+              ...(llmRes.text.trim() ? { output: llmRes.text.trim() } : {}),
+              ...(stepToolCalls.length > 0 ? { toolCalls: stepToolCalls } : {})
+            },
+            runSessionId
+          );
         };
 
         if (llmRes.toolCalls.length === 0) {
@@ -606,6 +743,9 @@ export class AgentCoordinator {
           break;
         }
 
+        let pendingSetCheckpoint = false;
+        let pendingRollback: { stepTitle: string; conclusion: string } | null = null;
+
         try {
           for (const call of llmRes.toolCalls) {
             if (abortController.signal.aborted) {
@@ -623,8 +763,8 @@ export class AgentCoordinator {
                 .map((s, idx) => buildPlanNode(s, null, 1, `Step ${idx + 1}`));
               activePlanNodeId = planTree[0]?.id ?? null;
               if (planTree[0]) planTree[0].status = 'in_progress';
-              stepCheckpointIndex = conversation.length;
-              await this.sessionStore.setPlanTree(planTree);
+              pendingSetCheckpoint = true;
+              await this.sessionStore.setPlanTree(planTree, runSessionId);
 
               const span = buildTimeSpan(callStartedMs);
               await pushLiveStep({
@@ -676,7 +816,7 @@ export class AgentCoordinator {
                 }
                 if (children[0]) children[0].status = 'in_progress';
                 activePlanNodeId = children[0]?.id ?? activePlanNodeId;
-                await this.sessionStore.setPlanTree(planTree);
+                await this.sessionStore.setPlanTree(planTree, runSessionId);
 
                 const span = buildTimeSpan(callStartedMs);
                 await pushLiveStep({
@@ -748,10 +888,8 @@ export class AgentCoordinator {
                 conclusion
               );
               activePlanNodeId = nextActiveId;
-              await this.sessionStore.setPlanTree(planTree);
+              await this.sessionStore.setPlanTree(planTree, runSessionId);
 
-              // Context rollback: prune verbose intermediate tool payloads back to checkpoint
-              // and carry forward ONLY the step's crisp conclusion for the next step.
               const span = buildTimeSpan(callStartedMs);
               await pushLiveStep({
                 kind: 'plan',
@@ -768,28 +906,16 @@ export class AgentCoordinator {
                 nextStepId: nextActiveId
               });
               stepToolCalls.push({ name: call.name, args: call.args, result: resultText, ...span });
-
-              if (conversation.length > stepCheckpointIndex + 2) {
-                // Keep everything up to checkpoint and inject clean rolled-back conclusion summary
-                conversation.splice(stepCheckpointIndex);
-                latestScanMsgByTab.clear();
-                conversation.push({
-                  role: 'user',
-                  text: `[STEP COMPLETED: ${
-                    completedNode?.title ?? 'Step'
-                  }]\nConclusion (input for next step): ${conclusion}\nRemaining plan:\n${formatPlanSummaryShort(
-                    planTree
-                  )}`
-                });
-                stepCheckpointIndex = conversation.length;
-              } else {
-                conversation.push({
-                  role: 'tool',
-                  toolCallId: call.id,
-                  name: call.name,
-                  content: resultText
-                });
-              }
+              conversation.push({
+                role: 'tool',
+                toolCallId: call.id,
+                name: call.name,
+                content: resultText
+              });
+              pendingRollback = {
+                stepTitle: completedNode?.title ?? 'Step',
+                conclusion
+              };
               continue;
             }
 
@@ -804,7 +930,7 @@ export class AgentCoordinator {
                   : 'Blocked on user input';
               blockedOnUser = true;
               markPlanBlockedOnUser(planTree, activePlanNodeId, reason);
-              await this.sessionStore.setPlanTree(planTree);
+              await this.sessionStore.setPlanTree(planTree, runSessionId);
 
               const span = buildTimeSpan(callStartedMs);
               await pushLiveStep({
@@ -930,10 +1056,13 @@ export class AgentCoordinator {
               store: this.store,
               tabManager: this.tabManager,
               sessionStore: this.sessionStore,
+              toolSuggestionStore: this.toolSuggestionStore,
+              targetSessionId: runSessionId,
               planNodeId: activePlanNodeId,
               signal: abortController.signal,
               onProgress: updateProgress,
               registerManagedTab: (id, keepOpen = false) => {
+                this.allOpenedTabIdsInRun.add(id);
                 if (keepOpen) {
                   this.keptManagedTabIds.add(id);
                   this.scratchManagedTabIds.delete(id);
@@ -1009,6 +1138,24 @@ export class AgentCoordinator {
           await flushStepTrace();
         }
 
+        // Apply deferred checkpoint / context rollback AFTER all tool_calls in the
+        // assistant turn have received matching tool responses so messages stay schema-valid.
+        if (pendingRollback && conversation.length > stepCheckpointIndex + 2) {
+          conversation.splice(stepCheckpointIndex);
+          latestScanMsgByTab.clear();
+          conversation.push({
+            role: 'user',
+            text: `[STEP COMPLETED: ${
+              pendingRollback.stepTitle
+            }]\nConclusion (input for next step): ${
+              pendingRollback.conclusion
+            }\nRemaining plan:\n${formatPlanSummaryShort(planTree)}`
+          });
+          stepCheckpointIndex = conversation.length;
+        } else if (pendingSetCheckpoint) {
+          stepCheckpointIndex = conversation.length;
+        }
+
         if (blockedOnUser) {
           break;
         }
@@ -1016,22 +1163,24 @@ export class AgentCoordinator {
         if (consecutiveErrors >= 2 && currentDepth < MAX_PLAN_DEPTH) {
           conversation.push({
             role: 'user',
-            text: 'You hit consecutive tool errors. Call decompose_step to break this down into smaller concrete steps, or call ask_user if blocked.'
+            text: 'You hit consecutive tool errors. Try an alternative path, call suggest_tool if a parser/capability is missing, call decompose_step to split smaller steps, or reply "STUCK - <3-7 words why>" if blocked.'
           });
         }
 
-        if (step === settings.maxSteps) {
+        if (step === settings.maxSteps && !finalAssistantText) {
           finalAssistantText =
-            llmRes.text ||
-            'Reached the configured step limit. Send "continue" to resume remaining plan steps or raise Steps in Settings.';
+            llmRes.text.trim() ||
+            (consecutiveErrors >= 2
+              ? 'STUCK - repeated tool or format errors'
+              : 'Reached the configured step budget. Send "continue" to finish remaining work.');
         }
       }
 
       if (!blockedOnUser && planTree.length > 0 && finalAssistantText && unfinishedNudges === 0) {
         markRemainingPlanCompleted(planTree);
-        await this.sessionStore.setPlanTree(planTree);
+        await this.sessionStore.setPlanTree(planTree, runSessionId);
       } else if (!blockedOnUser && planTree.length > 0 && listUnfinishedPlanSteps(planTree).length === 0) {
-        await this.sessionStore.setPlanTree(planTree);
+        await this.sessionStore.setPlanTree(planTree, runSessionId);
       }
 
       if (!proposedTip && hasDistinctToolChain(actionToolChain)) {
@@ -1067,18 +1216,26 @@ export class AgentCoordinator {
       }
 
       if (exploredUrls.size > 0 || knowledgeSavedTotal > 0) {
-        await this.appendTimedMessage(runStartedMs, {
-          role: 'status',
-          text: `Explored ${exploredUrls.size} page(s) in Webgent tab group • Saved ${knowledgeSavedTotal} knowledge node(s).`
-        });
+        await this.appendTimedMessage(
+          runStartedMs,
+          {
+            role: 'status',
+            text: `Explored ${exploredUrls.size} page(s) in Webgent tab group • Saved ${knowledgeSavedTotal} knowledge node(s).`
+          },
+          runSessionId
+        );
       }
 
-      await this.appendTimedMessage(runStartedMs, {
-        role: 'assistant',
-        text: finalAssistantText,
-        steps: executedSteps,
-        ...(proposedTip ? { tip: proposedTip } : {})
-      });
+      await this.appendTimedMessage(
+        runStartedMs,
+        {
+          role: 'assistant',
+          text: finalAssistantText.trim() || 'STUCK - unable to generate response',
+          steps: executedSteps,
+          ...(proposedTip ? { tip: proposedTip } : {})
+        },
+        runSessionId
+      );
 
       this.runState = {
         ...createIdleRunState(settings.maxSteps),
@@ -1089,37 +1246,78 @@ export class AgentCoordinator {
         abortController.signal.aborted ||
         (error instanceof Error && error.name === 'AbortError');
       if (isAbort) {
-        await this.appendTimedMessage(runStartedMs, {
-          role: 'status',
-          text: 'Task stopped.',
-          steps: executedSteps
-        });
+        await this.appendTimedMessage(
+          runStartedMs,
+          {
+            role: 'status',
+            text: 'Task stopped.',
+            steps: executedSteps
+          },
+          runSessionId
+        );
       } else {
-        const msg = error instanceof Error ? error.message : String(error);
+        const providerLabel = getProviderDescriptor(settings.provider).label;
+        const rawMsg = error instanceof Error ? error.message : String(error);
+        const msg = rawMsg.includes(providerLabel) || rawMsg.startsWith('STUCK -')
+          ? rawMsg
+          : `[${providerLabel}] ${rawMsg}`;
         const errSpan = buildTimeSpan(runStartedMs);
-        await this.sessionStore.appendTrace({
-          kind: 'error',
-          startedAt: errSpan.startedAt,
-          endedAt: errSpan.endedAt,
-          durationMs: errSpan.durationMs,
-          text: msg
-        });
-        await this.appendTimedMessage(runStartedMs, {
-          role: 'error',
-          text: msg,
-          steps: executedSteps
-        });
+        await this.sessionStore.appendTrace(
+          {
+            kind: 'error',
+            startedAt: errSpan.startedAt,
+            endedAt: errSpan.endedAt,
+            durationMs: errSpan.durationMs,
+            text: msg
+          },
+          runSessionId
+        );
+        await this.appendTimedMessage(
+          runStartedMs,
+          {
+            role: 'error',
+            text: msg,
+            steps: executedSteps
+          },
+          runSessionId
+        );
       }
       this.runState = {
         ...createIdleRunState(settings.maxSteps),
         detail: isAbort ? 'Stopped' : 'Error'
       };
     } finally {
+      const wasAbortedByStop =
+        this.activeAbort === null && abortController.signal.aborted;
       this.activeAbort = null;
-      const scratch = Array.from(this.scratchManagedTabIds);
-      this.scratchManagedTabIds.clear();
-      if (scratch.length > 0) {
-        await this.tabManager.closeManagedTabs(scratch);
+      this.activeRunSessionId = null;
+
+      if (!wasAbortedByStop) {
+        const { closedIds, openedCount } = await this.purgeAllAgentOpenedTabs();
+        if (closedIds.length > 0) {
+          await this.appendMessage(
+            {
+              role: 'status',
+              text: `All agent-opened tabs purged (${closedIds.length} closed: ${closedIds
+                .map((id) => `#${id}`)
+                .join(', ')}); your own tabs remain untouched.`
+            },
+            runSessionId
+          );
+        } else if (openedCount > 0) {
+          await this.appendMessage(
+            {
+              role: 'status',
+              text: `All agent-opened tabs purged (${openedCount} temporary tab(s) closed); your own tabs remain untouched.`
+            },
+            runSessionId
+          );
+        }
+      }
+
+      const viewed = await this.sessionStore.getActiveSession().catch(() => null);
+      if (viewed) {
+        await this.store.setSharedTabIds(viewed.sharedTabIds);
       }
       await this.broadcastUiSnapshot(undefined, activeTabId);
     }

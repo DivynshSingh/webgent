@@ -1,3 +1,10 @@
+import {
+  countWords,
+  formatTimeHms,
+  sanitizeJsonValue,
+  sanitizeUnpairedSurrogates
+} from '../../shared/time.js';
+import type { LlmApiRequestLog, LlmApiResponseLog } from '../../shared/types.js';
 import type {
   AgentTurnMessage,
   LLMInferenceCallbacks,
@@ -5,6 +12,30 @@ import type {
   ToolCall,
   ToolDefinition
 } from './types.js';
+
+export class LLMRequestError extends Error {
+  readonly providerName: string;
+  readonly status?: number;
+  readonly reqLog?: LlmApiRequestLog;
+  readonly respLog?: LlmApiResponseLog;
+
+  constructor(
+    message: string,
+    meta: {
+      providerName: string;
+      status?: number;
+      reqLog?: LlmApiRequestLog;
+      respLog?: LlmApiResponseLog;
+    }
+  ) {
+    super(message);
+    this.name = 'LLMRequestError';
+    this.providerName = meta.providerName;
+    if (meta.status !== undefined) this.status = meta.status;
+    if (meta.reqLog) this.reqLog = meta.reqLog;
+    if (meta.respLog) this.respLog = meta.respLog;
+  }
+}
 
 export interface ChatCompletionsRequestOptions {
   providerName: string;
@@ -63,36 +94,71 @@ export function toOpenAIMessages(
   systemPrompt: string,
   messages: AgentTurnMessage[]
 ): Array<Record<string, unknown>> {
-  const out: Array<Record<string, unknown>> = [{ role: 'system', content: systemPrompt }];
+  const out: Array<Record<string, unknown>> = [
+    { role: 'system', content: sanitizeUnpairedSurrogates(systemPrompt) }
+  ];
+
+  // Track open assistant tool_call_ids so interrupted/rolled-back turns never leave
+  // orphaned tool messages or unresponded assistant tool_calls rejected with HTTP 400.
+  let openToolIds: Set<string> | null = null;
+  let lastAssistantEntry: Record<string, unknown> | null = null;
+
+  const closeDanglingToolCalls = () => {
+    if (openToolIds && openToolIds.size > 0 && lastAssistantEntry) {
+      for (const missingId of openToolIds) {
+        out.push({
+          role: 'tool',
+          tool_call_id: missingId,
+          content: '[Tool execution rolled back or interrupted]'
+        });
+      }
+    }
+    openToolIds = null;
+    lastAssistantEntry = null;
+  };
 
   for (const msg of messages) {
     if (msg.role === 'user') {
-      out.push({ role: 'user', content: msg.text });
+      closeDanglingToolCalls();
+      out.push({ role: 'user', content: sanitizeUnpairedSurrogates(msg.text) });
     } else if (msg.role === 'assistant') {
+      closeDanglingToolCalls();
+      const safeText = sanitizeUnpairedSurrogates(msg.text);
       const entry: Record<string, unknown> = {
         role: 'assistant',
-        content: msg.text || null
+        content: safeText || null
       };
       if (msg.toolCalls.length > 0) {
+        openToolIds = new Set(msg.toolCalls.map((tc) => tc.id));
+        lastAssistantEntry = entry;
         entry.tool_calls = msg.toolCalls.map((tc) => ({
           id: tc.id,
           type: 'function',
           function: {
             name: tc.name,
-            arguments: JSON.stringify(tc.args)
+            arguments: JSON.stringify(sanitizeJsonValue(tc.args))
           }
         }));
       }
       out.push(entry);
     } else {
+      if (!openToolIds || !openToolIds.has(msg.toolCallId)) {
+        continue;
+      }
+      openToolIds.delete(msg.toolCallId);
       out.push({
         role: 'tool',
         tool_call_id: msg.toolCallId,
-        content: msg.content
+        content: sanitizeUnpairedSurrogates(msg.content)
       });
+      if (openToolIds.size === 0) {
+        openToolIds = null;
+        lastAssistantEntry = null;
+      }
     }
   }
 
+  closeDanglingToolCalls();
   return out;
 }
 
@@ -134,19 +200,98 @@ export async function executeChatCompletionsRequest(
     fetchInit.signal = opts.signal;
   }
 
-  const response = await fetch(opts.invokeUrl, fetchInit);
+  const sentMs = Date.now();
+  const sanitizedReqData: Record<string, unknown> = {
+    invokeUrl: opts.invokeUrl,
+    model: opts.payload.model,
+    stream: opts.stream,
+    max_tokens: opts.payload.max_tokens,
+    messages: opts.payload.messages,
+    tools: Array.isArray(opts.payload.tools)
+      ? opts.payload.tools.map((t) => {
+          const fn = (t as { function?: { name?: string } })?.function;
+          return fn?.name ?? 'tool';
+        })
+      : []
+  };
+  const reqLog: LlmApiRequestLog = {
+    sentAt: new Date(sentMs).toISOString(),
+    timestamp: sentMs,
+    time: formatTimeHms(sentMs),
+    wordCount: countWords(sanitizedReqData),
+    data: sanitizedReqData
+  };
+
+  let response: Response;
+  try {
+    response = await fetch(opts.invokeUrl, fetchInit);
+  } catch (err) {
+    const receivedMs = Date.now();
+    const errMessage = err instanceof Error ? err.message : String(err);
+    const respData: Record<string, unknown> = { error: errMessage };
+    throw new LLMRequestError(`${opts.providerName} network error: ${errMessage}`, {
+      providerName: opts.providerName,
+      reqLog,
+      respLog: {
+        receivedAt: new Date(receivedMs).toISOString(),
+        timestamp: receivedMs,
+        time: formatTimeHms(receivedMs),
+        wordCount: countWords(respData),
+        data: respData
+      }
+    });
+  }
+
   if (!response.ok) {
     const errText = await safeReadErrorText(response);
-    throw new Error(`${opts.providerName} API error (${response.status}): ${errText}`);
+    const receivedMs = Date.now();
+    const respData: Record<string, unknown> = {
+      status: response.status,
+      error: errText
+    };
+    throw new LLMRequestError(
+      `${opts.providerName} API error (${response.status}): ${errText}`,
+      {
+        providerName: opts.providerName,
+        status: response.status,
+        reqLog,
+        respLog: {
+          receivedAt: new Date(receivedMs).toISOString(),
+          timestamp: receivedMs,
+          time: formatTimeHms(receivedMs),
+          wordCount: countWords(respData),
+          data: respData
+        }
+      }
+    );
   }
 
   const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
-  if (opts.stream && response.body && !contentType.includes('application/json')) {
-    return parseSseStream(response.body, opts.idPrefix, opts.callbacks);
-  }
+  const parsed =
+    opts.stream && response.body && !contentType.includes('application/json')
+      ? await parseSseStream(response.body, opts.idPrefix, opts.callbacks)
+      : parseJsonResponse(
+          (await response.json()) as ChatCompletionNonStreamResponse,
+          opts.idPrefix
+        );
 
-  const json = (await response.json()) as ChatCompletionNonStreamResponse;
-  return parseJsonResponse(json, opts.idPrefix);
+  const receivedMs = Date.now();
+  const respData: Record<string, unknown> = {
+    text: parsed.text,
+    ...(parsed.reasoningText ? { reasoningText: parsed.reasoningText } : {}),
+    toolCalls: parsed.toolCalls
+  };
+  parsed.telemetry = {
+    req: reqLog,
+    resp: {
+      receivedAt: new Date(receivedMs).toISOString(),
+      timestamp: receivedMs,
+      time: formatTimeHms(receivedMs),
+      wordCount: countWords(respData),
+      data: respData
+    }
+  };
+  return parsed;
 }
 
 function parseJsonResponse(
