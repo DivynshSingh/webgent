@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => {
   return {
     localMemory,
     tabs,
+    nextCreatedId: 200,
     sendToTabMessages: [] as Array<{ tabId: number; type: string }>
   };
 });
@@ -39,6 +40,23 @@ vi.mock('webextension-polyfill', () => ({
     tabs: {
       query: vi.fn(async () => Array.from(mocks.tabs.values())),
       get: vi.fn(async (id: number) => mocks.tabs.get(id)),
+      create: vi.fn(async (props: { url: string; active?: boolean; windowId?: number }) => {
+        const id = mocks.nextCreatedId++;
+        const created = {
+          id,
+          windowId: props.windowId ?? 1,
+          url: props.url,
+          title: 'Search Results',
+          status: 'complete',
+          active: Boolean(props.active)
+        };
+        mocks.tabs.set(id, created);
+        return created;
+      }),
+      remove: vi.fn(async (tabId: number) => {
+        mocks.tabs.delete(tabId);
+      }),
+      group: vi.fn(async (opts: { groupId?: number }) => opts.groupId ?? 888),
       sendMessage: vi.fn(async (tabId: number, msg: { type: string; css?: string }) => {
         mocks.sendToTabMessages.push({ tabId, type: msg.type });
         const t = mocks.tabs.get(tabId);
@@ -97,7 +115,9 @@ vi.mock('webextension-polyfill', () => ({
                   nodeId: 2,
                   tag: 'p',
                   section: 'Overview',
-                  text: 'Webgent uses DOM traversal only and excludes canvas elements.'
+                  text: t?.url.includes('google.com/search')
+                    ? 'FPV Motor 2207 $12.99 ESC 45A $28.50 Frame $19.99'
+                    : 'Webgent uses DOM traversal only and excludes canvas elements.'
                 }
               ]
             }
@@ -340,7 +360,14 @@ describe('AgentCoordinator adaptive loop, dynamic planning, skills & traces', ()
     expect(finalSnap.planTree[0]?.subtasks).toHaveLength(2);
 
     const assistantMsg = finalSnap.messages.find((m) => m.role === 'assistant')!;
+    const hmsRegex = /^\d{2}:\d{2}:\d{2}$/;
     expect(assistantMsg.steps?.length).toBeGreaterThanOrEqual(4);
+    expect(assistantMsg.time).toMatch(hmsRegex);
+    expect(assistantMsg.startedAt).toMatch(hmsRegex);
+    expect(assistantMsg.endedAt).toMatch(hmsRegex);
+    expect(typeof assistantMsg.durationMs).toBe('number');
+    expect(assistantMsg.steps?.[0]?.startedAt).toMatch(hmsRegex);
+    expect(assistantMsg.steps?.[0]?.endedAt).toMatch(hmsRegex);
 
     // Proposed skill tip attached at end of message
     expect(assistantMsg.tip?.kind).toBe('promote_skill');
@@ -365,15 +392,25 @@ describe('AgentCoordinator adaptive loop, dynamic planning, skills & traces', ()
     expect(session.pageContexts[0]?.simplifiedDom).not.toContain('<html>');
 
     expect(session.traceLog[0]?.kind).toBe('user_message');
+    expect(session.traceLog[0]?.time).toMatch(hmsRegex);
     expect(session.traceLog[0]?.text).toBe('Add dark theme and summarize this page');
 
     const actionTraces = session.traceLog.filter((t) => t.kind === 'agent_action');
-    expect(actionTraces.length).toBe(4);
-    expect(
-      actionTraces.some((t) =>
-        t.toolCalls?.some((tc) => tc.name === 'apply_page_style' && !tc.isError)
-      )
-    ).toBe(true);
+    expect(actionTraces.length).toBeGreaterThanOrEqual(4);
+    expect(actionTraces[0]?.startedAt).toMatch(hmsRegex);
+    expect(actionTraces[0]?.endedAt).toMatch(hmsRegex);
+    expect(actionTraces[0]?.pageScan?.startedAt).toMatch(hmsRegex);
+    expect(actionTraces[0]?.pageScan?.endedAt).toMatch(hmsRegex);
+    expect(actionTraces[0]?.llm?.startedAt).toMatch(hmsRegex);
+    expect(actionTraces[0]?.llm?.endedAt).toMatch(hmsRegex);
+
+    const styleCall = actionTraces
+      .flatMap((t) => t.toolCalls ?? [])
+      .find((tc) => tc.name === 'apply_page_style');
+    expect(styleCall?.isError).toBeUndefined();
+    expect(styleCall?.startedAt).toMatch(hmsRegex);
+    expect(styleCall?.endedAt).toMatch(hmsRegex);
+    expect(typeof styleCall?.durationMs).toBe('number');
     expect(actionTraces[actionTraces.length - 1]?.output).toContain(
       'Added dark theme to Docs'
     );
@@ -467,6 +504,258 @@ describe('AgentCoordinator adaptive loop, dynamic planning, skills & traces', ()
     const restoredSnap = await coordinator.switchSession(s1Id);
     expect(restoredSnap.sharedTabCount).toBe(1);
     expect((await tabManager.getTabSharingList({ skipSync: true })).tabs[0]?.shared).toBe(true);
+  });
+
+  it('opens a new search tab via open_tab + regex extract_page_data + close_tab even when 0 user tabs are shared', async () => {
+    await saveSettings({
+      provider: 'subq-savant',
+      invokeUrl: 'https://api.subq.ai/v1/chat/completions',
+      model: 'subq-savant-1.5',
+      apiKey: 'subq-test-key',
+      maxSteps: 16,
+      maxCrawlPages: 5,
+      temperature: 1,
+      topP: 1,
+      maxTokens: 2048,
+      stream: false,
+      reasoningEffort: 'high',
+      hoverExpand: false,
+      crtSize: 72,
+      showSteps: true
+    });
+
+    mocks.nextCreatedId = 200;
+    let callIdx = 0;
+    globalThis.fetch = vi.fn(async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return jsonResponse({
+          tool_calls: [
+            {
+              id: 'tc-open',
+              function: {
+                name: 'open_tab',
+                arguments: JSON.stringify({ query: 'cheapest hobby fpv drone parts', keepOpen: true })
+              }
+            }
+          ]
+        });
+      }
+      if (callIdx === 2) {
+        return jsonResponse({
+          tool_calls: [
+            {
+              id: 'tc-regex',
+              function: {
+                name: 'extract_page_data',
+                arguments: JSON.stringify({
+                  tabId: 200,
+                  pattern: '\\$\\d+(?:\\.\\d{2})?',
+                  target: 'text'
+                })
+              }
+            }
+          ]
+        });
+      }
+      if (callIdx === 3) {
+        return jsonResponse({
+          tool_calls: [
+            {
+              id: 'tc-close',
+              function: {
+                name: 'close_tab',
+                arguments: JSON.stringify({ tabId: 200 })
+              }
+            }
+          ]
+        });
+      }
+      return jsonResponse({
+        content: 'Found FPV prices: Motor $12.99, Frame $19.99, ESC $28.50.'
+      });
+    }) as unknown as typeof fetch;
+
+    const store = new StateGraphStore();
+    const sessionStore = new SessionStore();
+    const skillStore = new SkillStore();
+    const tabManager = new TabManager(store, sessionStore);
+    // Notice: 0 shared user tabs
+    const coordinator = new AgentCoordinator(
+      store,
+      tabManager,
+      new NvidiaNimClient(),
+      sessionStore,
+      skillStore
+    );
+
+    await coordinator.runTask('Find cheapest hobby FPV drone parts', {
+      id: 7,
+      windowId: 1,
+      url: 'https://example.com/private'
+    });
+
+    await vi.waitFor(async () => {
+      const snap = await coordinator.getUiSnapshot('https://example.com/private', 7);
+      expect(snap.runState.running).toBe(false);
+      expect(snap.messages.some((m) => m.role === 'assistant')).toBe(true);
+    });
+
+    const finalSnap = await coordinator.getUiSnapshot('https://example.com/private', 7);
+    const assistant = finalSnap.messages.find((m) => m.role === 'assistant')!;
+    expect(assistant.text).toContain('$12.99');
+    expect(assistant.steps?.map((s) => s.toolName)).toEqual([
+      'open_tab',
+      'extract_page_data',
+      'close_tab'
+    ]);
+    // Temporary managed tab was closed cleanly by close_tab
+    expect(mocks.tabs.has(200)).toBe(false);
+  });
+
+  it('rolls back noisy intermediate turns on complete_step, pauses cleanly on ask_user, and resumes on next turn', async () => {
+    await saveSettings({
+      provider: 'subq-savant',
+      invokeUrl: 'https://api.subq.ai/v1/chat/completions',
+      model: 'subq-savant-1.5',
+      apiKey: 'subq-test-key',
+      maxSteps: 16,
+      maxCrawlPages: 5,
+      temperature: 1,
+      topP: 1,
+      maxTokens: 2048,
+      stream: false,
+      reasoningEffort: 'high',
+      hoverExpand: false,
+      crtSize: 72,
+      showSteps: true
+    });
+
+    const requestBodies: string[] = [];
+    let callIdx = 0;
+    globalThis.fetch = vi.fn(async (_url, init) => {
+      callIdx += 1;
+      requestBodies.push(String(init?.body ?? ''));
+
+      if (callIdx === 1) {
+        return jsonResponse({
+          tool_calls: [
+            {
+              id: 'tc-plan',
+              function: {
+                name: 'update_plan',
+                arguments: JSON.stringify({
+                  steps: [
+                    { title: 'Scan form', goal: 'Inspect fields', successCriteria: 'Fields listed' },
+                    { title: 'Fill fields', goal: 'Enter answers', successCriteria: 'All fields edited' }
+                  ]
+                })
+              }
+            }
+          ]
+        });
+      }
+      if (callIdx === 2) {
+        return jsonResponse({
+          tool_calls: [
+            {
+              id: 'tc-scan',
+              function: { name: 'scan_page', arguments: JSON.stringify({}) }
+            }
+          ]
+        });
+      }
+      if (callIdx === 3) {
+        return jsonResponse({
+          tool_calls: [
+            {
+              id: 'tc-done',
+              function: {
+                name: 'complete_step',
+                arguments: JSON.stringify({
+                  conclusion: 'Form needs Name (#10) and Email (#13).'
+                })
+              }
+            }
+          ]
+        });
+      }
+      if (callIdx === 4) {
+        return jsonResponse({
+          tool_calls: [
+            {
+              id: 'tc-ask',
+              function: {
+                name: 'ask_user',
+                arguments: JSON.stringify({
+                  reason: 'Missing applicant details',
+                  question: 'Please share Name and Email to fill the form.'
+                })
+              }
+            }
+          ]
+        });
+      }
+      // Second user turn resumes with blocked plan state + prior chat history
+      return jsonResponse({
+        content: 'Resuming step 2 ("Fill fields") with your Name and Email.'
+      });
+    }) as unknown as typeof fetch;
+
+    const store = new StateGraphStore();
+    const sessionStore = new SessionStore();
+    const skillStore = new SkillStore();
+    const tabManager = new TabManager(store, sessionStore);
+    await tabManager.setTabShared(7, true);
+    const coordinator = new AgentCoordinator(
+      store,
+      tabManager,
+      new NvidiaNimClient(),
+      sessionStore,
+      skillStore
+    );
+
+    await coordinator.runTask('Fill this application form', {
+      id: 7,
+      windowId: 1,
+      url: 'https://docs.google.com/forms/d/demo/viewform'
+    });
+
+    await vi.waitFor(async () => {
+      const snap = await coordinator.getUiSnapshot('https://docs.google.com/forms/d/demo/viewform', 7);
+      expect(snap.runState.running).toBe(false);
+      expect(snap.messages.some((m) => m.role === 'assistant')).toBe(true);
+    });
+
+    // Call 4 (right after complete_step) received the crisp conclusion with mid-step scan_page turns rolled back
+    const req4Parsed = JSON.parse(requestBodies[3]!) as {
+      messages: Array<{ role: string; name?: string; content?: string }>;
+    };
+    expect(requestBodies[3]).toContain('Form needs Name (#10) and Email (#13).');
+    expect(req4Parsed.messages.some((m) => m.role === 'tool' && m.name === 'scan_page')).toBe(
+      false
+    );
+
+    const midSnap = await coordinator.getUiSnapshot('https://docs.google.com/forms/d/demo/viewform', 7);
+    expect(midSnap.planTree[0]?.status).toBe('completed');
+    expect(midSnap.planTree[1]?.status).toBe('blocked_on_user');
+
+    // User replies -> second turn automatically receives prior chat + active plan state
+    await coordinator.runTask('Use Test User and test@example.com', {
+      id: 7,
+      windowId: 1,
+      url: 'https://docs.google.com/forms/d/demo/viewform'
+    });
+
+    await vi.waitFor(async () => {
+      const snap = await coordinator.getUiSnapshot('https://docs.google.com/forms/d/demo/viewform', 7);
+      expect(snap.runState.running).toBe(false);
+      expect(snap.messages.filter((m) => m.role === 'assistant')).toHaveLength(2);
+    });
+
+    expect(requestBodies[4]).toContain('[in_progress] Fill fields');
+    expect(requestBodies[4]).toContain('Form needs Name (#10) and Email (#13).');
+    expect(requestBodies[4]).toContain('Please share Name and Email to fill the form.');
   });
 });
 

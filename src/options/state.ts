@@ -23,7 +23,7 @@ export const settingsFormAtom = atom<AgentSettings>({
     model: DEFAULT_MODEL,
     apiKey: '',
     providerConfigs: {},
-    maxSteps: 8,
+    maxSteps: 16,
     maxCrawlPages: 10,
     temperature: 1,
     topP: 1,

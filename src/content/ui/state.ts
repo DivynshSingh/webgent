@@ -145,6 +145,16 @@ export const exportNoticeAtom = atom<string | null>({
   default: null
 });
 
+export const optimisticCurrentTabSharedAtom = atom<boolean | null>({
+  key: 'webgent/optimisticCurrentTabShared',
+  default: null
+});
+
+export const currentTabSyncingAtom = atom<boolean>({
+  key: 'webgent/currentTabSyncing',
+  default: false
+});
+
 export const tvWidgetStatusSelector = selector<{
   crtSize: number;
   running: boolean;
@@ -304,12 +314,17 @@ export const headerStatusSelector = selector<{
   showSteps: boolean;
   running: boolean;
   totalKnowledgeCount: number;
+  currentTabShared: boolean;
+  currentTabScriptable: boolean;
+  currentTabSyncing: boolean;
 }>({
   key: 'webgent/headerStatus',
   get: ({ get }) => {
     const snapshot = get(snapshotAtom);
     const hasPendingSend = get(optimisticMessagesAtom).length > 0;
     const exportNotice = get(exportNoticeAtom);
+    const optimisticTabShared = get(optimisticCurrentTabSharedAtom);
+    const currentTabSyncing = get(currentTabSyncingAtom);
     if (!snapshot) {
       return {
         configured: true,
@@ -322,7 +337,10 @@ export const headerStatusSelector = selector<{
         skillsText: 'SKILLS',
         showSteps: true,
         running: false,
-        totalKnowledgeCount: 0
+        totalKnowledgeCount: 0,
+        currentTabShared: optimisticTabShared ?? false,
+        currentTabScriptable: true,
+        currentTabSyncing
       };
     }
 
@@ -343,6 +361,10 @@ export const headerStatusSelector = selector<{
     const skillsCount = snapshot.skills?.length ?? 0;
 
     const providerLabel = getProviderDescriptor(settings.provider).label;
+    const currentTabShared =
+      optimisticTabShared !== null
+        ? optimisticTabShared
+        : Boolean(snapshot.currentTabShared);
 
     return {
       configured: settings.configured,
@@ -357,7 +379,10 @@ export const headerStatusSelector = selector<{
       skillsText: skillsCount > 0 ? `SKILLS ${skillsCount}` : 'SKILLS',
       showSteps: settings.showSteps,
       running: runState.running,
-      totalKnowledgeCount
+      totalKnowledgeCount,
+      currentTabShared,
+      currentTabScriptable: snapshot.currentTabScriptable !== false,
+      currentTabSyncing
     };
   }
 });

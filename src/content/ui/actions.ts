@@ -1,24 +1,20 @@
 import { useMemo, type RefObject } from 'react';
 import { useRecoilCallback } from 'recoil';
-import { browser } from '../../shared/browser.js';
-import { completeExportResponseDetailed } from '../../shared/download.js';
-import type {
-  ContentToBgMessage,
-  ExportSessionsResponse,
-  PageKnowledgePreviewResponse,
-  TabSharingResponse
-} from '../../shared/messages.js';
+import type { ContentToBgMessage, TabSharingResponse } from '../../shared/messages.js';
 import type { SharedTabEntry, UiSnapshot } from '../../shared/types.js';
+import { agentApi } from './agentApi.js';
 import {
   activeEmptyCueAtom,
   cardSizeAtom,
   collapsedGroupKeysAtom,
   collapsedStepMsgIdsAtom,
+  currentTabSyncingAtom,
   editingSessionIdAtom,
   expandedStepMsgIdsAtom,
   exportNoticeAtom,
   knowledgePreviewAtom,
   mainViewAtom,
+  optimisticCurrentTabSharedAtom,
   optimisticMessagesAtom,
   pendingSyncTabIdsAtom,
   promptDraftAtom,
@@ -30,11 +26,48 @@ import {
 } from './state.js';
 import { pickEmptyCue } from './styles.js';
 
+export { agentApi };
+
 export async function sendToBg(message: ContentToBgMessage): Promise<unknown> {
-  try {
-    return await browser.runtime.sendMessage(message);
-  } catch {
-    return null;
+  switch (message.type) {
+    case 'GET_UI_STATE':
+      return agentApi.getUiState();
+    case 'RUN_AGENT_TASK':
+      return agentApi.runTask(message.prompt);
+    case 'STOP_AGENT_TASK':
+      return agentApi.stopTask();
+    case 'CLEAR_CHAT':
+      return agentApi.clearChat();
+    case 'NEW_SESSION':
+      return agentApi.createSession(message.title);
+    case 'SWITCH_SESSION':
+      return agentApi.switchSession(message.sessionId);
+    case 'RENAME_SESSION':
+      return agentApi.renameSession(message.sessionId, message.title);
+    case 'DELETE_SESSION':
+      return agentApi.deleteSession(message.sessionId);
+    case 'RESPOND_SKILL_TIP':
+      return agentApi.respondSkillTip(message.messageId, message.skillId, message.action);
+    case 'DELETE_SKILL':
+      return agentApi.deleteSkill(message.skillId);
+    case 'TOGGLE_SHOW_STEPS':
+      return agentApi.setShowSteps(message.showSteps);
+    case 'GET_TAB_SHARING':
+      return agentApi.getTabSharing();
+    case 'SET_TAB_SHARED':
+      return agentApi.setTabShared(message.tabId, message.shared);
+    case 'SET_ALL_TABS_SHARED':
+      return agentApi.setAllTabsShared(message.shared);
+    case 'TOGGLE_CURRENT_TAB_SHARED':
+      return agentApi.toggleCurrentTabShared(message.shared);
+    case 'GET_PAGE_KNOWLEDGE_PREVIEW':
+      return agentApi.getPageKnowledgePreview(message.url);
+    case 'OPEN_OPTIONS':
+      return agentApi.openOptions();
+    case 'SAVE_CARD_PREFS':
+      return agentApi.saveCardPrefs(message.prefs);
+    default:
+      return null;
   }
 }
 
@@ -42,21 +75,7 @@ export async function exportSessionArchiveJson(
   _shadowRoot: ShadowRoot | null,
   sessionId?: string
 ): Promise<{ ok: boolean; filename?: string; error?: string }> {
-  try {
-    const res = (await browser.runtime.sendMessage(
-      sessionId ? { type: 'EXPORT_SESSION', sessionId } : { type: 'EXPORT_SESSION' }
-    )) as ExportSessionsResponse | null;
-    const completed = completeExportResponseDetailed(res);
-    if (!completed.ok) {
-      return {
-        ok: false,
-        ...(completed.error ? { error: completed.error } : {})
-      };
-    }
-    return { ok: true, ...(res?.filename ? { filename: res.filename } : {}) };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) };
-  }
+  return agentApi.exportSessionArchive(sessionId);
 }
 
 /**
@@ -253,10 +272,7 @@ export function useWebgentActions(shadowRootRef: RefObject<ShadowRoot | null>) {
           ...prev,
           status: 'loading'
         }));
-        const res = (await sendToBg({
-          type: 'GET_PAGE_KNOWLEDGE_PREVIEW',
-          url: window.location.href
-        })) as PageKnowledgePreviewResponse | null;
+        const res = await agentApi.getPageKnowledgePreview(window.location.href);
 
         if (!res?.ok) {
           set(knowledgePreviewAtom, { status: 'error' as const, items: [] });
@@ -440,6 +456,28 @@ export function useWebgentActions(shadowRootRef: RefObject<ShadowRoot | null>) {
     []
   );
 
+  const toggleCurrentTabSharedOptimistic = useRecoilCallback(
+    ({ snapshot, set }) =>
+      async () => {
+        const snap = snapshot.getLoadable(snapshotAtom).getValue();
+        const prevOpt = snapshot.getLoadable(optimisticCurrentTabSharedAtom).getValue();
+        const currentShared =
+          prevOpt !== null ? prevOpt : Boolean(snap?.currentTabShared);
+        const targetShared = !currentShared;
+
+        set(optimisticCurrentTabSharedAtom, targetShared);
+        set(currentTabSyncingAtom, true);
+
+        const nextSnap = await agentApi.toggleCurrentTabShared(targetShared);
+        set(currentTabSyncingAtom, false);
+        set(optimisticCurrentTabSharedAtom, null);
+        if (nextSnap) {
+          applySnapshotFromBg(nextSnap);
+        }
+      },
+    [applySnapshotFromBg]
+  );
+
   const exportSession = useRecoilCallback(
     ({ set }) =>
       async (sessionId?: string) => {
@@ -470,6 +508,7 @@ export function useWebgentActions(shadowRootRef: RefObject<ShadowRoot | null>) {
       renameSession,
       submitPrompt,
       switchSession,
+      toggleCurrentTabSharedOptimistic,
       toggleGroupCollapsed,
       toggleMessageSteps,
       toggleTabSharingOptimistic
@@ -487,6 +526,7 @@ export function useWebgentActions(shadowRootRef: RefObject<ShadowRoot | null>) {
       renameSession,
       submitPrompt,
       switchSession,
+      toggleCurrentTabSharedOptimistic,
       toggleGroupCollapsed,
       toggleMessageSteps,
       toggleTabSharingOptimistic

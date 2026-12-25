@@ -1,5 +1,5 @@
 import type { CSSProperties, PointerEvent, RefObject } from 'react';
-import { memo, useCallback, useLayoutEffect, useRef } from 'react';
+import { memo, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { useRecoilState, useRecoilValue, useSetRecoilState } from 'recoil';
 import type { UiSnapshot } from '../../shared/types.js';
@@ -94,6 +94,7 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
 
   const isDraggingRef = useRef(false);
   const isResizingRef = useRef(false);
+  const [isDragging, setIsDragging] = useState(false);
   const pointerInCardRef = useRef(false);
   const hoverOpenTimerRef = useRef<number | null>(null);
   const hoverCollapseTimerRef = useRef<number | null>(null);
@@ -183,13 +184,6 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
     }
   }, []);
 
-  const commitAnchorPos = useCallback(
-    (x: number, y: number) => {
-      setCardPos({ x, y });
-    },
-    [setCardPos]
-  );
-
   const flashHighlights = useCallback(
     (rects: HighlightRect[]) => {
       if (highlightTimerRef.current !== null) {
@@ -207,7 +201,140 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
     [setHighlights]
   );
 
-  // Subscribe cleanly to host bridge commands without imperative controller refs
+  // Unified drag state hosted on anchorElRef so hover-expand grab -> collapse -> drag
+  // never drops pointer capture when the card hides.
+  const anchorDragRef = useRef<{
+    pointerId: number | null;
+    source: 'widget' | 'header' | null;
+    startX: number;
+    startY: number;
+    originLeft: number;
+    originTop: number;
+    moved: boolean;
+    lastX: number | null;
+    lastY: number | null;
+  }>({
+    pointerId: null,
+    source: null,
+    startX: 0,
+    startY: 0,
+    originLeft: 0,
+    originTop: 0,
+    moved: false,
+    lastX: null,
+    lastY: null
+  });
+
+  const startAnchorDrag = useCallback(
+    (e: PointerEvent<HTMLElement>, source: 'widget' | 'header') => {
+      const anchor = anchorElRef.current;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      anchorDragRef.current = {
+        pointerId: e.pointerId,
+        source,
+        startX: e.clientX,
+        startY: e.clientY,
+        originLeft: rect.left,
+        originTop: rect.top,
+        moved: false,
+        lastX: null,
+        lastY: null
+      };
+      isDraggingRef.current = true;
+      clearTimers();
+      if (typeof anchor.setPointerCapture === 'function') {
+        try {
+          anchor.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore synthetic pointer ids in unit tests
+        }
+      }
+      setIsDragging(true);
+    },
+    [clearTimers]
+  );
+
+  const handleAnchorPointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    const st = anchorDragRef.current;
+    if (st.pointerId !== e.pointerId) return;
+    const anchor = anchorElRef.current;
+    if (!anchor) return;
+
+    const dx = e.clientX - st.startX;
+    const dy = e.clientY - st.startY;
+    if (!st.moved && Math.hypot(dx, dy) > 4) {
+      st.moved = true;
+
+      // If hoverExpand opened the card and the user grabs the card to reposition,
+      // collapse back to the CRT TV icon right under the cursor for smooth placement.
+      if (st.source === 'header' && hoverExpandRef.current && expandedRef.current) {
+        pointerInCardRef.current = false;
+        clearTimers();
+        flushSync(() => setExpandedState(false));
+        const tvRect = anchor.getBoundingClientRect();
+        const tvW = tvRect.width || 72;
+        const tvH = tvRect.height || 80;
+        const maxX = Math.max(10, (window.innerWidth || 1280) - tvW - 10);
+        const maxY = Math.max(10, (window.innerHeight || 800) - tvH - 10);
+        st.originLeft = Math.round(clamp(e.clientX - tvW / 2, 10, maxX));
+        st.originTop = Math.round(clamp(e.clientY - tvH / 2, 10, maxY));
+        st.startX = e.clientX;
+        st.startY = e.clientY;
+        st.lastX = st.originLeft;
+        st.lastY = st.originTop;
+        anchor.style.right = '';
+        anchor.style.bottom = '';
+        anchor.style.left = `${st.originLeft}px`;
+        anchor.style.top = `${st.originTop}px`;
+        return;
+      }
+    }
+    if (!st.moved) return;
+
+    const rect = anchor.getBoundingClientRect();
+    const maxX = Math.max(10, (window.innerWidth || 1280) - rect.width - 10);
+    const maxY = Math.max(10, (window.innerHeight || 800) - rect.height - 10);
+    const nextX = Math.round(clamp(st.originLeft + (e.clientX - st.startX), 10, maxX));
+    const nextY = Math.round(clamp(st.originTop + (e.clientY - st.startY), 10, maxY));
+    st.lastX = nextX;
+    st.lastY = nextY;
+
+    anchor.style.right = '';
+    anchor.style.bottom = '';
+    anchor.style.left = `${nextX}px`;
+    anchor.style.top = `${nextY}px`;
+  };
+
+  const finishAnchorDrag = (e: PointerEvent<HTMLDivElement>) => {
+    const st = anchorDragRef.current;
+    if (st.pointerId !== e.pointerId) return;
+    const anchor = anchorElRef.current;
+    if (
+      anchor &&
+      typeof anchor.hasPointerCapture === 'function' &&
+      anchor.hasPointerCapture(st.pointerId)
+    ) {
+      anchor.releasePointerCapture(st.pointerId);
+    }
+
+    const source = st.source;
+    const moved = st.moved;
+    const lastX = st.lastX;
+    const lastY = st.lastY;
+
+    st.pointerId = null;
+    st.source = null;
+    isDraggingRef.current = false;
+    setIsDragging(false);
+
+    if (moved && lastX !== null && lastY !== null) {
+      setCardPos({ x: lastX, y: lastY });
+    } else if (!moved && source === 'widget') {
+      setExpanded(true, true);
+    }
+  };
+
   useLayoutEffect(() => {
     return bridge.subscribe((cmd) => {
       switch (cmd.type) {
@@ -233,7 +360,6 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
     });
   }, [bridge, actions, setExpanded, setCardSize, flashHighlights]);
 
-  // Native hover & focusout listeners on card chassis
   useLayoutEffect(() => {
     const cardEl = cardElRef.current;
     if (!cardEl) return;
@@ -267,7 +393,6 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
     };
   }, [scheduleAutoCollapse, isCardFocused]);
 
-  // Global Shift+W shortcut & window resize clamping
   useLayoutEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
@@ -310,7 +435,6 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
     };
   }, [hostEl, setExpanded, setCardPos, clearTimers]);
 
-  // Ref-based resize gesture so 60fps resizing never triggers full React tree re-renders
   const resizeRef = useRef<{
     dir: ResizeDir | null;
     pointerId: number | null;
@@ -367,7 +491,13 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
     };
     isResizingRef.current = true;
     clearTimers();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (typeof e.currentTarget.setPointerCapture === 'function') {
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore synthetic events in tests
+      }
+    }
   };
 
   const handleResizeMove = (e: PointerEvent<HTMLDivElement>) => {
@@ -434,7 +564,10 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
   const handleResizeUp = (e: PointerEvent<HTMLDivElement>) => {
     const st = resizeRef.current;
     if (st.pointerId !== e.pointerId) return;
-    if (e.currentTarget.hasPointerCapture(st.pointerId)) {
+    if (
+      typeof e.currentTarget.hasPointerCapture === 'function' &&
+      e.currentTarget.hasPointerCapture(st.pointerId)
+    ) {
       e.currentTarget.releasePointerCapture(st.pointerId);
     }
     st.pointerId = null;
@@ -462,14 +595,19 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
     <>
       <HighlightsOverlay />
 
-      <div ref={anchorElRef} className="wg-anchor" style={anchorStyle}>
+      <div
+        ref={anchorElRef}
+        className="wg-anchor"
+        style={anchorStyle}
+        onPointerMove={handleAnchorPointerMove}
+        onPointerUp={finishAnchorDrag}
+        onPointerCancel={finishAnchorDrag}
+      >
         <CrtTvWidget
-          anchorElRef={anchorElRef}
+          isDragging={isDragging}
           isDraggingRef={isDraggingRef}
           isResizingRef={isResizingRef}
-          clearHoverTimers={clearTimers}
-          onExpand={(focus) => setExpanded(true, focus)}
-          onMoveAnchorCommit={commitAnchorPos}
+          onStartWidgetDrag={(e) => startAnchorDrag(e, 'widget')}
           onHoverScheduleOpen={scheduleHoverOpen}
           onHoverCancelOpen={cancelHoverOpen}
         />
@@ -484,37 +622,39 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
             height: `${clampedHeight}px`
           }}
         >
-          <CardHeader
-            shadowRootRef={shadowRootRef}
-            anchorElRef={anchorElRef}
-            isDraggingRef={isDraggingRef}
-            clearHoverTimers={clearTimers}
-            onMoveAnchorCommit={commitAnchorPos}
-            onCollapse={handleCollapse}
-          />
-
-          <div className="wg-body-shell">
-            <SidePanel shadowRootRef={shadowRootRef} />
-            <main className="wg-main-pane">
-              <ChatView
+          {expanded && (
+            <>
+              <CardHeader
                 shadowRootRef={shadowRootRef}
-                inputElRef={inputElRef}
+                isDragging={isDragging}
+                onStartHeaderDrag={(e) => startAnchorDrag(e, 'header')}
                 onCollapse={handleCollapse}
               />
-              <TabSharingView shadowRootRef={shadowRootRef} />
-            </main>
-          </div>
 
-          {RESIZE_DIRS.map((dir) => (
-            <div
-              key={dir}
-              className={`wg-rz wg-rz-${dir}`}
-              onPointerDown={(e) => handleResizeDown(dir, e)}
-              onPointerMove={handleResizeMove}
-              onPointerUp={handleResizeUp}
-              onPointerCancel={handleResizeUp}
-            />
-          ))}
+              <div className="wg-body-shell">
+                <SidePanel shadowRootRef={shadowRootRef} />
+                <main className="wg-main-pane">
+                  <ChatView
+                    shadowRootRef={shadowRootRef}
+                    inputElRef={inputElRef}
+                    onCollapse={handleCollapse}
+                  />
+                  <TabSharingView shadowRootRef={shadowRootRef} />
+                </main>
+              </div>
+
+              {RESIZE_DIRS.map((dir) => (
+                <div
+                  key={dir}
+                  className={`wg-rz wg-rz-${dir}`}
+                  onPointerDown={(e) => handleResizeDown(dir, e)}
+                  onPointerMove={handleResizeMove}
+                  onPointerUp={handleResizeUp}
+                  onPointerCancel={handleResizeUp}
+                />
+              ))}
+            </>
+          )}
         </div>
       </div>
     </>

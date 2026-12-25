@@ -874,4 +874,149 @@ describe('WebgentCardUI + CrtTvWidget', () => {
       if (origImpl) sendMessageMock.mockImplementation(origImpl);
     }
   });
+
+  it('renders GFM Markdown tables/bold/links, displays running spinner, and supports one-click red/green Share Tab pill', async () => {
+    const origImpl = sendMessageMock.getMockImplementation();
+    try {
+      sendMessageMock.mockImplementation((msg: { type: string; shared?: boolean }) => {
+        if (msg.type === 'TOGGLE_CURRENT_TAB_SHARED') {
+          const toggled = makeSnapshot();
+          toggled.sharedTabCount = msg.shared ? 1 : 0;
+          toggled.excludedTabCount = msg.shared ? 0 : 1;
+          toggled.currentTabId = 5;
+          toggled.currentTabShared = Boolean(msg.shared);
+          toggled.currentTabScriptable = true;
+          return Promise.resolve(toggled) as unknown as Promise<null>;
+        }
+        return Promise.resolve(null);
+      });
+
+      const snap = makeSnapshot();
+      snap.currentTabId = 5;
+      snap.currentTabShared = false;
+      snap.currentTabScriptable = true;
+      snap.runState = {
+        ...snap.runState,
+        running: true,
+        phase: 'Tool',
+        step: 2,
+        liveSteps: [
+          {
+            index: 1,
+            kind: 'tool',
+            toolName: 'open_tab',
+            title: 'open_tab',
+            detail: 'query="drone"',
+            status: 'running',
+            startedAt: '12:00:01'
+          }
+        ]
+      };
+      snap.messages = [
+        {
+          id: 'm-md',
+          role: 'assistant',
+          text: '### Parts List\n\n**Cheapest** option:\n\n| Part | Price |\n|---|---|\n| Motor | $12.99 |',
+          timestamp: Date.now()
+        }
+      ];
+
+      mountCard(snap, true);
+
+      // GFM Markdown rendered as real HTML table, heading, and strong tags
+      const md = capturedShadow!.querySelector('.wg-msg.assistant .wg-md') as HTMLDivElement;
+      expect(md.querySelector('h3')?.textContent).toBe('Parts List');
+      expect(md.querySelector('strong')?.textContent).toBe('Cheapest');
+      expect(md.querySelector('table')).not.toBeNull();
+      expect(Array.from(md.querySelectorAll('td')).map((td) => td.textContent)).toEqual([
+        'Motor',
+        '$12.99'
+      ]);
+
+      // Rotating spinners render on running status strip and running step line
+      expect(capturedShadow!.querySelectorAll('.wg-spinner')).toHaveLength(2);
+
+      // Share Tab button starts red/muted and flips to green/shared on click
+      const sharePill = capturedShadow!.querySelector('.wg-tab-share-pill') as HTMLButtonElement;
+      expect(sharePill.classList.contains('muted')).toBe(true);
+      expect(sharePill.textContent).toContain('Share Tab');
+
+      await act(async () => {
+        sharePill.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(sendMessageMock).toHaveBeenCalledWith({
+        type: 'TOGGLE_CURRENT_TAB_SHARED',
+        shared: true
+      });
+      const updatedPill = capturedShadow!.querySelector('.wg-tab-share-pill') as HTMLButtonElement;
+      expect(updatedPill.classList.contains('shared')).toBe(true);
+      expect(updatedPill.textContent).toContain('Tab: Shared');
+    } finally {
+      if (origImpl) sendMessageMock.mockImplementation(origImpl);
+    }
+  });
+
+  it('collapses back to CRT TV icon when user grabs card header to reposition while hoverExpand is enabled', () => {
+    const snap = makeSnapshot({ hoverExpand: true });
+    mountCard(snap, true);
+
+    const anchor = capturedShadow!.querySelector('.wg-anchor') as HTMLDivElement;
+    const header = capturedShadow!.querySelector('.wg-header') as HTMLDivElement;
+    const card = capturedShadow!.querySelector('.wg-card') as HTMLDivElement;
+    const tv = capturedShadow!.querySelector('.wg-tv-btn') as HTMLButtonElement;
+
+    const makePointerEvent = (
+      type: string,
+      opts: { button?: number; pointerId?: number; clientX: number; clientY: number }
+    ) =>
+      Object.assign(
+        new window.MouseEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          button: opts.button ?? 0,
+          clientX: opts.clientX,
+          clientY: opts.clientY
+        }),
+        { pointerId: opts.pointerId ?? 1 }
+      );
+
+    expect(card.style.display).toBe('flex');
+
+    act(() => {
+      header.dispatchEvent(
+        makePointerEvent('pointerdown', {
+          button: 0,
+          pointerId: 1,
+          clientX: 300,
+          clientY: 300
+        })
+      );
+      anchor.dispatchEvent(
+        makePointerEvent('pointermove', {
+          pointerId: 1,
+          clientX: 250,
+          clientY: 260
+        })
+      );
+    });
+
+    // Grabbing the hover-opened card collapses it back into CRT TV icon cleanly
+    expect(card.style.display).toBe('none');
+    expect(tv.style.display).toBe('inline-flex');
+    expect(anchor.style.left).not.toBe('');
+
+    act(() => {
+      anchor.dispatchEvent(
+        makePointerEvent('pointerup', {
+          pointerId: 1,
+          clientX: 240,
+          clientY: 250
+        })
+      );
+    });
+    expect(card.style.display).toBe('none');
+  });
 });

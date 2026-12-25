@@ -31,7 +31,7 @@ export const DEFAULT_SETTINGS: AgentSettings = {
   model: DEFAULT_DESCRIPTOR.defaultModel,
   apiKey: '',
   providerConfigs: {},
-  maxSteps: 8,
+  maxSteps: 16,
   maxCrawlPages: 10,
   temperature: 1,
   topP: 1,

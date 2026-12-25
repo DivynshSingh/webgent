@@ -1,7 +1,7 @@
 import type { RefObject } from 'react';
 import { memo, useEffect, useRef, useState } from 'react';
 import { useRecoilState, useRecoilValue } from 'recoil';
-import { sendToBg, useWebgentActions } from './actions.js';
+import { agentApi, useWebgentActions } from './actions.js';
 import {
   editingSessionIdAtom,
   filteredSessionsSelector,
@@ -226,7 +226,7 @@ export const SidePanel = memo(function SidePanel({ shadowRootRef }: SidePanelPro
           <button
             type="button"
             className="wg-side-nav-btn"
-            onClick={() => void sendToBg({ type: 'OPEN_OPTIONS' })}
+            onClick={() => void agentApi.openOptions()}
           >
             Deck ↗
           </button>

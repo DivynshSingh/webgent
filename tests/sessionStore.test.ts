@@ -68,6 +68,9 @@ describe('SessionStore + Streamlined Page Context, Chat Trace & JSON Export', ()
       kind: 'agent_action',
       step: 1,
       model: 'subq-savant-1.5',
+      startedAt: '12:00:00',
+      endedAt: '12:00:02',
+      durationMs: 2000,
       latencyMs: 210,
       reasoning: 'Read simplified DOM node #2.',
       output: 'Done.',
@@ -76,6 +79,8 @@ describe('SessionStore + Streamlined Page Context, Chat Trace & JSON Export', ()
           name: 'apply_page_style',
           args: { styleId: 'dark' },
           result: 'Applied page style "dark".',
+          startedAt: '12:00:01',
+          endedAt: '12:00:02',
           durationMs: 12
         }
       ]
@@ -84,9 +89,15 @@ describe('SessionStore + Streamlined Page Context, Chat Trace & JSON Export', ()
     const s1Updated = await sessionStore.getActiveSession();
     expect(s1Updated.pageContexts).toHaveLength(1);
     expect(s1Updated.pageContexts[0]?.simplifiedDom).toContain('Example Updated');
+    expect(s1Updated.pageContexts[0]?.updatedAtTime).toMatch(/^\d{2}:\d{2}:\d{2}$/);
     expect(s1Updated.traceLog).toHaveLength(2);
     expect(s1Updated.traceLog[0]?.kind).toBe('user_message');
+    expect(s1Updated.traceLog[0]?.time).toMatch(/^\d{2}:\d{2}:\d{2}$/);
     expect(s1Updated.traceLog[1]?.kind).toBe('agent_action');
+    expect(s1Updated.traceLog[1]?.startedAt).toBe('12:00:00');
+    expect(s1Updated.traceLog[1]?.endedAt).toBe('12:00:02');
+    expect(s1Updated.traceLog[1]?.toolCalls?.[0]?.startedAt).toBe('12:00:01');
+    expect(s1Updated.traceLog[1]?.toolCalls?.[0]?.endedAt).toBe('12:00:02');
     expect(s1Updated.traceLog[1]?.reasoning).toBe('Read simplified DOM node #2.');
     expect(s1Updated.traceLog[1]?.toolCalls?.[0]?.name).toBe('apply_page_style');
 

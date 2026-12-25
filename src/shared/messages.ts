@@ -27,6 +27,7 @@ export type ContentToBgMessage =
   | { type: 'TOGGLE_SHOW_STEPS'; showSteps: boolean }
   | { type: 'GET_TAB_SHARING' }
   | { type: 'SET_TAB_SHARED'; tabId: number; shared: boolean }
+  | { type: 'TOGGLE_CURRENT_TAB_SHARED'; shared?: boolean }
   | { type: 'SET_ALL_TABS_SHARED'; shared: boolean; exceptTabId?: number }
   | { type: 'CLEAR_KNOWLEDGE'; url?: string }
   | { type: 'GET_PAGE_KNOWLEDGE_PREVIEW'; url: string }

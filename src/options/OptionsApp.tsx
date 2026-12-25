@@ -157,6 +157,7 @@ function SettingsSection() {
       maxSteps: Number(form.maxSteps) || 8,
       maxCrawlPages: Number(form.maxCrawlPages) || 10,
       crtSize: Number(form.crtSize) || 72
+      
     };
 
     void browser.runtime
@@ -304,7 +305,7 @@ function SettingsSection() {
             <input
               type="number"
               min="2"
-              max="25"
+              max="60"
               value={form.maxSteps}
               onChange={(e) => updateField('maxSteps', Number(e.target.value))}
             />

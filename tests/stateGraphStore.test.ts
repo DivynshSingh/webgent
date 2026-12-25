@@ -169,5 +169,11 @@ describe('StateGraphStore', () => {
     const hits = await reloaded.queryKnowledge({ query: 'ring buffers' });
     expect(hits).toHaveLength(1);
     expect(hits[0]?.canonicalUrl).toBe('https://acme.dev/blog/post-1');
+
+    // Persist check: heavy domSubgraph is stripped from storage.local to keep RAM/disk lean
+    const rawSaved = localMemory.get('webgent_state_graph_v1') as {
+      tabs?: Record<string, { domSubgraph: unknown }>;
+    };
+    expect(rawSaved?.tabs?.['1']?.domSubgraph).toBeNull();
   });
 });

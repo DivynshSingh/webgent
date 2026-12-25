@@ -74,12 +74,29 @@ browser.tabs.onRemoved.addListener((tabId) => {
   void store.removeTab(tabId);
 });
 
+async function syncActiveTabsUi(): Promise<void> {
+  const activeTabs = await browser.tabs.query({ active: true });
+  await Promise.all(
+    activeTabs
+      .filter((t) => typeof t.id === 'number' && isScriptableUrl(t.url))
+      .map(async (t) => {
+        const snap = await coordinator.getUiSnapshot(t.url, t.id);
+        await browser.tabs
+          .sendMessage(t.id!, {
+            type: 'UI_STATE_SYNC',
+            snapshot: snap
+          } satisfies BgToContentMessage)
+          .catch(() => undefined);
+      })
+  );
+}
+
 browser.tabs.onActivated.addListener((activeInfo) => {
   void (async () => {
     await store.setActiveTab(activeInfo.tabId);
     const tab = await browser.tabs.get(activeInfo.tabId).catch(() => null);
     if (tab && isScriptableUrl(tab.url)) {
-      const snap = await coordinator.getUiSnapshot(tab.url);
+      const snap = await coordinator.getUiSnapshot(tab.url, activeInfo.tabId);
       await browser.tabs
         .sendMessage(activeInfo.tabId, {
           type: 'UI_STATE_SYNC',
@@ -99,7 +116,7 @@ browser.action.onClicked.addListener((tab) => {
           await browser.tabs.sendMessage(tab.id, {
             type: 'TOGGLE_CARD'
           } satisfies BgToContentMessage);
-          const snap = await coordinator.getUiSnapshot(tab.url);
+          const snap = await coordinator.getUiSnapshot(tab.url, tab.id);
           await browser.tabs.sendMessage(tab.id, {
             type: 'UI_STATE_SYNC',
             snapshot: snap
@@ -176,7 +193,7 @@ browser.runtime.onMessage.addListener((rawMsg: unknown, sender: Runtime.MessageS
   switch (msg.type) {
     // --- Content Script UI <-> Background ---
     case 'GET_UI_STATE':
-      return coordinator.getUiSnapshot(sender.tab?.url);
+      return coordinator.getUiSnapshot(sender.tab?.url, sender.tab?.id);
 
     case 'RUN_AGENT_TASK': {
       const senderTabInfo: { id?: number; windowId?: number; url?: string } = {};
@@ -218,20 +235,8 @@ browser.runtime.onMessage.addListener((rawMsg: unknown, sender: Runtime.MessageS
     case 'TOGGLE_SHOW_STEPS':
       return (async () => {
         await saveSettings({ showSteps: msg.showSteps });
-        const snap = await coordinator.getUiSnapshot(sender.tab?.url);
-        const activeTabs = await browser.tabs.query({ active: true });
-        await Promise.all(
-          activeTabs
-            .filter((t) => typeof t.id === 'number' && isScriptableUrl(t.url))
-            .map((t) =>
-              browser.tabs
-                .sendMessage(t.id!, {
-                  type: 'UI_STATE_SYNC',
-                  snapshot: snap
-                } satisfies BgToContentMessage)
-                .catch(() => undefined)
-            )
-        );
+        const snap = await coordinator.getUiSnapshot(sender.tab?.url, sender.tab?.id);
+        await syncActiveTabsUi();
         return snap;
       })();
 
@@ -245,26 +250,26 @@ browser.runtime.onMessage.addListener((rawMsg: unknown, sender: Runtime.MessageS
         };
       })();
 
+    case 'TOGGLE_CURRENT_TAB_SHARED':
+      return (async () => {
+        const tabId = sender.tab?.id;
+        if (typeof tabId !== 'number' || !isScriptableUrl(sender.tab?.url)) {
+          return coordinator.getUiSnapshot(sender.tab?.url, tabId);
+        }
+        const currentlyShared = await store.isTabShared(tabId);
+        const nextShared =
+          typeof msg.shared === 'boolean' ? msg.shared : !currentlyShared;
+        await tabManager.setTabShared(tabId, nextShared);
+        const snap = await coordinator.getUiSnapshot(sender.tab?.url, tabId);
+        void syncActiveTabsUi();
+        return snap;
+      })();
+
     case 'SET_TAB_SHARED':
       return (async () => {
         await tabManager.setTabShared(msg.tabId, msg.shared);
         const res = await tabManager.getTabSharingList({ skipSync: true });
-        void (async () => {
-          const snap = await coordinator.getUiSnapshot(sender.tab?.url);
-          const activeTabs = await browser.tabs.query({ active: true });
-          await Promise.all(
-            activeTabs
-              .filter((t) => typeof t.id === 'number' && isScriptableUrl(t.url))
-              .map((t) =>
-                browser.tabs
-                  .sendMessage(t.id!, {
-                    type: 'UI_STATE_SYNC',
-                    snapshot: snap
-                  } satisfies BgToContentMessage)
-                  .catch(() => undefined)
-              )
-          );
-        })();
+        void syncActiveTabsUi();
         return {
           ok: true,
           supportsTabGroups: res.supportsTabGroups,
@@ -276,22 +281,7 @@ browser.runtime.onMessage.addListener((rawMsg: unknown, sender: Runtime.MessageS
       return (async () => {
         await tabManager.setAllTabsShared(msg.shared, msg.exceptTabId);
         const res = await tabManager.getTabSharingList({ skipSync: true });
-        void (async () => {
-          const snap = await coordinator.getUiSnapshot(sender.tab?.url);
-          const activeTabs = await browser.tabs.query({ active: true });
-          await Promise.all(
-            activeTabs
-              .filter((t) => typeof t.id === 'number' && isScriptableUrl(t.url))
-              .map((t) =>
-                browser.tabs
-                  .sendMessage(t.id!, {
-                    type: 'UI_STATE_SYNC',
-                    snapshot: snap
-                  } satisfies BgToContentMessage)
-                  .catch(() => undefined)
-              )
-          );
-        })();
+        void syncActiveTabsUi();
         return {
           ok: true,
           supportsTabGroups: res.supportsTabGroups,
@@ -302,7 +292,7 @@ browser.runtime.onMessage.addListener((rawMsg: unknown, sender: Runtime.MessageS
     case 'CLEAR_KNOWLEDGE':
       return (async () => {
         await store.clearKnowledge(msg.url);
-        return coordinator.getUiSnapshot(sender.tab?.url);
+        return coordinator.getUiSnapshot(sender.tab?.url, sender.tab?.id);
       })();
 
     case 'GET_PAGE_KNOWLEDGE_PREVIEW':
@@ -333,20 +323,7 @@ browser.runtime.onMessage.addListener((rawMsg: unknown, sender: Runtime.MessageS
       }
       return (async () => {
         const updated = await saveSettings(msg.settings);
-        const snap = await coordinator.getUiSnapshot();
-        const activeTabs = await browser.tabs.query({ active: true });
-        await Promise.all(
-          activeTabs
-            .filter((t) => typeof t.id === 'number' && isScriptableUrl(t.url))
-            .map((t) =>
-              browser.tabs
-                .sendMessage(t.id!, {
-                  type: 'UI_STATE_SYNC',
-                  snapshot: snap
-                } satisfies BgToContentMessage)
-                .catch(() => undefined)
-            )
-        );
+        void syncActiveTabsUi();
         return updated;
       })();
 

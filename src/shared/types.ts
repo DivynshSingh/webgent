@@ -1,4 +1,5 @@
 import type { LLMProviderId } from './llmProviders.js';
+import type { TimeSpan } from './time.js';
 
 export const SCHEMA_VERSION = '1.0.0' as const;
 
@@ -227,6 +228,8 @@ export interface ExecutedStep {
   detail: string;
   toolName?: string;
   status: 'running' | 'completed' | 'failed' | 'decomposed';
+  startedAt?: string;
+  endedAt?: string;
   durationMs?: number;
 }
 
@@ -245,6 +248,10 @@ export interface ChatMessage {
   role: ChatRole;
   text: string;
   timestamp: number;
+  time?: string;
+  startedAt?: string;
+  endedAt?: string;
+  durationMs?: number;
   steps?: ExecutedStep[];
   tip?: AgentTip;
   meta?: {
@@ -259,7 +266,16 @@ export type PlanNodeStatus =
   | 'in_progress'
   | 'completed'
   | 'decomposed'
+  | 'blocked_on_user'
   | 'failed';
+
+export interface AgentActionRecord {
+  timestamp: number;
+  time: string;
+  tool: string;
+  detail: string;
+  managedTabId?: number;
+}
 
 export interface PlanNode {
   schemaVersion: typeof SCHEMA_VERSION;
@@ -301,6 +317,7 @@ export interface AgentPageContext {
   title: string;
   simplifiedDom: string;
   updatedAt: number;
+  updatedAtTime?: string;
 }
 
 export interface TraceToolCall {
@@ -308,6 +325,8 @@ export interface TraceToolCall {
   args: Record<string, unknown>;
   result: string;
   isError?: boolean;
+  startedAt?: string;
+  endedAt?: string;
   durationMs?: number;
 }
 
@@ -318,10 +337,16 @@ export interface TraceEvent {
   traceId: string;
   sessionId: string;
   timestamp: number;
+  time?: string;
+  startedAt?: string;
+  endedAt?: string;
+  durationMs?: number;
   kind: TraceEventKind;
   step?: number;
   model?: string;
   latencyMs?: number;
+  pageScan?: TimeSpan;
+  llm?: TimeSpan;
   text?: string;
   reasoning?: string;
   output?: string;
@@ -352,6 +377,7 @@ export interface AgentSessionRecord {
   planTree: PlanNode[];
   pageContexts: AgentPageContext[];
   traceLog: TraceEvent[];
+  actionsLedger?: AgentActionRecord[];
 }
 
 export type ExportedSessionBundle = AgentSessionRecord;
@@ -390,6 +416,9 @@ export interface UiSnapshot {
   openTabCount: number;
   sharedTabCount?: number;
   excludedTabCount?: number;
+  currentTabId?: number | null;
+  currentTabShared?: boolean;
+  currentTabScriptable?: boolean;
 }
 
 export interface FindMatch {

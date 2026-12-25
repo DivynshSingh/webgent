@@ -292,6 +292,7 @@ export class CrtScreenEngine {
   private running = false;
   private rafId: number | null = null;
   private lastDrawMs = 0;
+  private visibilityListener: (() => void) | null = null;
 
   private mode: ScreenMode = 'static';
   private modeStartedAt = 0;
@@ -338,8 +339,24 @@ export class CrtScreenEngine {
     if (this.active === visible) return;
     this.active = visible;
     if (visible) {
-      this.startLoop();
+      if (!this.visibilityListener && typeof document?.addEventListener === 'function') {
+        this.visibilityListener = () => {
+          if (document.hidden) {
+            this.stopLoop();
+          } else if (this.active) {
+            this.startLoop();
+          }
+        };
+        document.addEventListener('visibilitychange', this.visibilityListener);
+      }
+      if (!document?.hidden) {
+        this.startLoop();
+      }
     } else {
+      if (this.visibilityListener && typeof document?.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', this.visibilityListener);
+        this.visibilityListener = null;
+      }
       this.stopLoop();
     }
   }
@@ -352,11 +369,12 @@ export class CrtScreenEngine {
     if (this.rafId !== null) return;
     if (!this.ctx || typeof window.requestAnimationFrame !== 'function') return;
     const tick = (now: number) => {
-      if (!this.active) {
+      if (!this.active || document.hidden) {
         this.rafId = null;
         return;
       }
-      if (!document.hidden && now - this.lastDrawMs >= 42) {
+      const interval = this.mode === 'static' ? 110 : 42;
+      if (now - this.lastDrawMs >= interval) {
         this.lastDrawMs = now;
         this.stepAndDraw(now);
       }

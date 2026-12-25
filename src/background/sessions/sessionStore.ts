@@ -1,6 +1,8 @@
 import { browser } from '../../shared/browser.js';
+import { formatTimeHms, type TimeSpan } from '../../shared/time.js';
 import {
   SCHEMA_VERSION,
+  type AgentActionRecord,
   type AgentPageContext,
   type AgentSessionMeta,
   type AgentSessionRecord,
@@ -166,7 +168,10 @@ export class SessionStore {
         messages: Array.isArray(raw.messages) ? raw.messages : [],
         planTree: Array.isArray(raw.planTree) ? raw.planTree : [],
         pageContexts: validContexts,
-        traceLog: validTraces
+        traceLog: validTraces,
+        actionsLedger: Array.isArray(rawTyped.actionsLedger)
+          ? rawTyped.actionsLedger.slice(-30)
+          : []
       };
     } catch {
       return null;
@@ -222,7 +227,8 @@ export class SessionStore {
       messages: [],
       planTree: [],
       pageContexts: [],
-      traceLog: []
+      traceLog: [],
+      actionsLedger: []
     };
 
     this.activeSession = session;
@@ -412,7 +418,8 @@ export class SessionStore {
       url: input.url,
       title: input.title,
       simplifiedDom: input.simplifiedDom,
-      updatedAt: now
+      updatedAt: now,
+      updatedAtTime: formatTimeHms(now)
     };
     const existingIdx = session.pageContexts.findIndex(
       (c) => (input.url && c.url === input.url) || c.tabId === input.tabId
@@ -433,9 +440,15 @@ export class SessionStore {
 
   async appendTrace(input: {
     kind: TraceEventKind;
+    time?: string;
+    startedAt?: string;
+    endedAt?: string;
+    durationMs?: number;
     step?: number;
     model?: string;
     latencyMs?: number;
+    pageScan?: TimeSpan;
+    llm?: TimeSpan;
     text?: string;
     reasoning?: string;
     output?: string;
@@ -444,16 +457,23 @@ export class SessionStore {
     toolCalls?: TraceToolCall[];
   }): Promise<TraceEvent> {
     const session = await this.ensureLoaded();
+    const now = Date.now();
     const event: TraceEvent = {
       schemaVersion: SCHEMA_VERSION,
       traceId: generateUuid(),
       sessionId: session.sessionId,
-      timestamp: Date.now(),
+      timestamp: now,
+      time: input.time ?? formatTimeHms(now),
       kind: input.kind
     };
+    if (input.startedAt !== undefined) event.startedAt = input.startedAt;
+    if (input.endedAt !== undefined) event.endedAt = input.endedAt;
+    if (input.durationMs !== undefined) event.durationMs = input.durationMs;
     if (input.step !== undefined) event.step = input.step;
     if (input.model !== undefined) event.model = input.model;
     if (input.latencyMs !== undefined) event.latencyMs = input.latencyMs;
+    if (input.pageScan !== undefined) event.pageScan = input.pageScan;
+    if (input.llm !== undefined) event.llm = input.llm;
     if (input.text !== undefined) event.text = input.text;
     if (input.reasoning !== undefined) event.reasoning = input.reasoning;
     if (input.output !== undefined) event.output = input.output;
@@ -470,6 +490,9 @@ export class SessionStore {
 
   async appendMessage(msg: ChatMessage): Promise<ChatMessage> {
     const session = await this.ensureLoaded();
+    if (!msg.time) {
+      msg.time = formatTimeHms(msg.timestamp);
+    }
     session.messages.push(msg);
     await this.persistActiveSession();
     return msg;
@@ -493,6 +516,29 @@ export class SessionStore {
     session.planTree = [];
     session.pageContexts = [];
     session.traceLog = [];
+    session.actionsLedger = [];
+    await this.persistActiveSession();
+  }
+
+  async recordActionLedger(entry: {
+    tool: string;
+    detail: string;
+    managedTabId?: number;
+  }): Promise<void> {
+    const session = await this.ensureLoaded();
+    const now = Date.now();
+    const list = session.actionsLedger ?? [];
+    const item: AgentActionRecord = {
+      timestamp: now,
+      time: formatTimeHms(now),
+      tool: entry.tool,
+      detail: entry.detail
+    };
+    if (entry.managedTabId !== undefined) {
+      item.managedTabId = entry.managedTabId;
+    }
+    list.push(item);
+    session.actionsLedger = list.slice(-30);
     await this.persistActiveSession();
   }
 

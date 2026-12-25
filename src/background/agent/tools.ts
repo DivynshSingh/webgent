@@ -6,365 +6,10 @@ import type {
   KnowledgeSection
 } from '../../shared/types.js';
 import type { StateGraphStore } from '../graph/stateGraphStore.js';
-import type { ToolDefinition } from '../llm/types.js';
 import type { SessionStore } from '../sessions/sessionStore.js';
 import type { TabManager } from '../tabs/tabManager.js';
 
-export const ADAPTIVE_PLAN_TOOLS: ToolDefinition[] = [
-  {
-    name: 'update_plan',
-    description:
-      'Optional: formulate or update a minimal dynamic plan ONLY when the task genuinely requires multiple coordinated steps or exploration. Skip for simple direct answers.',
-    parameters: {
-      type: 'object',
-      properties: {
-        steps: {
-          type: 'array',
-          description: 'Minimal list of concrete steps needed.',
-          items: {
-            type: 'object',
-            properties: {
-              title: { type: 'string', description: 'Short 2-5 word step title.' },
-              goal: { type: 'string', description: 'What this step accomplishes.' },
-              successCriteria: {
-                type: 'string',
-                description: 'Observable completion criteria.'
-              }
-            },
-            required: ['title', 'goal']
-          }
-        }
-      },
-      required: ['steps']
-    }
-  },
-  {
-    name: 'decompose_step',
-    description:
-      'Breaks a stuck or unexpectedly complex step into 2-4 smaller concrete sub-steps and recursively works through them.',
-    parameters: {
-      type: 'object',
-      properties: {
-        stepTitle: {
-          type: 'string',
-          description: 'Optional title of the step being split.'
-        },
-        reason: {
-          type: 'string',
-          description: 'Why finer breakdown is needed.'
-        },
-        substeps: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              title: { type: 'string', description: 'Short sub-step title.' },
-              goal: { type: 'string', description: 'Concrete sub-goal.' },
-              successCriteria: { type: 'string', description: 'Completion condition.' }
-            },
-            required: ['title', 'goal']
-          }
-        }
-      },
-      required: ['reason', 'substeps']
-    }
-  },
-  {
-    name: 'use_tool_strategy',
-    description:
-      'Selects and records an existing Tool-Strategy or learned Skill (a reusable sequence of tools) to follow for this task.',
-    parameters: {
-      type: 'object',
-      properties: {
-        strategyId: {
-          type: 'string',
-          description: 'The ID of the Tool-Strategy or learned Skill to apply.'
-        }
-      },
-      required: ['strategyId']
-    }
-  },
-  {
-    name: 'propose_skill',
-    description:
-      'Drafts a reusable Skill / Tool-Strategy from a sequence of tools you just used so the user can choose to save it as a reusable tool at the end of your message.',
-    parameters: {
-      type: 'object',
-      properties: {
-        name: {
-          type: 'string',
-          description: 'Short 2-4 word skill name (e.g. "Dark Theme Page").'
-        },
-        description: {
-          type: 'string',
-          description: 'One-sentence description of what the skill does.'
-        },
-        steps: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              tool: { type: 'string', description: 'Tool name used in the sequence.' },
-              purpose: { type: 'string', description: 'What this tool call accomplishes.' }
-            },
-            required: ['tool', 'purpose']
-          }
-        }
-      },
-      required: ['name', 'description', 'steps']
-    }
-  }
-];
-
-export const AGENT_TOOLS: ToolDefinition[] = [
-  {
-    name: 'get_browser_graph',
-    description:
-      'Returns the hierarchical browser state graph: all open tabs, active tab, managed Webgent tab group status, recent navigation edges, and stored page knowledge count.',
-    parameters: {
-      type: 'object',
-      properties: {}
-    }
-  },
-  {
-    name: 'scan_page',
-    description:
-      'Scans the DOM of a tab (defaults to active tab), excluding pixel surfaces like <canvas>, and returns a compressed semantic/interactive DOM subgraph, navigable links index, viewport state, and readable content blocks.',
-    parameters: {
-      type: 'object',
-      properties: {
-        tabId: {
-          type: 'integer',
-          description: 'Optional target tabId. Omit to scan the active tab.'
-        }
-      }
-    }
-  },
-  {
-    name: 'read_page_content',
-    description:
-      'Reads paginated full text blocks from the scanned tab when a page or blog post has more content beyond the initial scan.',
-    parameters: {
-      type: 'object',
-      properties: {
-        tabId: {
-          type: 'integer',
-          description: 'Optional tabId. Omit for active tab.'
-        },
-        offset: {
-          type: 'integer',
-          description: 'Zero-based content block offset (default 0).'
-        },
-        limit: {
-          type: 'integer',
-          description: 'Number of blocks to fetch (1-80, default 30).'
-        }
-      }
-    }
-  },
-  {
-    name: 'find_on_page',
-    description:
-      'Searches DOM text, links, and form fields on a page for a query string, optionally scrolling to and highlighting matches.',
-    parameters: {
-      type: 'object',
-      properties: {
-        query: {
-          type: 'string',
-          description: 'Text or keyword to find on the page.'
-        },
-        highlight: {
-          type: 'boolean',
-          description: 'Whether to visually highlight and scroll to the first match (default true).'
-        },
-        tabId: {
-          type: 'integer',
-          description: 'Optional tabId. Omit for active tab.'
-        }
-      },
-      required: ['query']
-    }
-  },
-  {
-    name: 'scroll_page',
-    description:
-      'Scrolls the page (up, down, top, bottom) or scrolls a specific nodeId into view. Useful for reading below-the-fold or lazy-loaded content.',
-    parameters: {
-      type: 'object',
-      properties: {
-        direction: {
-          type: 'string',
-          enum: ['up', 'down', 'top', 'bottom'],
-          description: 'Scroll direction when nodeId is not specified.'
-        },
-        amount: {
-          type: 'integer',
-          description: 'Optional pixel scroll distance.'
-        },
-        nodeId: {
-          type: 'integer',
-          description: 'Optional DOM nodeId to scroll into view.'
-        },
-        tabId: {
-          type: 'integer',
-          description: 'Optional tabId. Omit for active tab.'
-        }
-      }
-    }
-  },
-  {
-    name: 'click_element',
-    description:
-      'Clicks an interactive DOM element by its nodeId from scan_page (never <canvas>).',
-    parameters: {
-      type: 'object',
-      properties: {
-        nodeId: {
-          type: 'integer',
-          description: 'Target element nodeId.'
-        },
-        tabId: {
-          type: 'integer',
-          description: 'Optional tabId. Omit for active tab.'
-        }
-      },
-      required: ['nodeId']
-    }
-  },
-  {
-    name: 'edit_element',
-    description:
-      'Edits text/value in an input, textarea, select, or contenteditable DOM element by nodeId (never <canvas>).',
-    parameters: {
-      type: 'object',
-      properties: {
-        nodeId: {
-          type: 'integer',
-          description: 'Target editable element nodeId.'
-        },
-        value: {
-          type: 'string',
-          description: 'Text or option value to enter.'
-        },
-        submit: {
-          type: 'boolean',
-          description: 'Whether to press Enter / submit parent form after editing.'
-        },
-        tabId: {
-          type: 'integer',
-          description: 'Optional tabId. Omit for active tab.'
-        }
-      },
-      required: ['nodeId', 'value']
-    }
-  },
-  {
-    name: 'apply_page_style',
-    description:
-      'Applies CSS styling to the active page (e.g. dark theme, readability tweaks, hiding elements) or inline style to a specific nodeId. Captures before/after HTML snapshots.',
-    parameters: {
-      type: 'object',
-      properties: {
-        css: {
-          type: 'string',
-          description: 'Full CSS stylesheet rules (when targetNodeId is omitted) or inline CSS declarations (when targetNodeId is set).'
-        },
-        styleId: {
-          type: 'string',
-          description: 'Optional style identifier such as "dark-theme".'
-        },
-        targetNodeId: {
-          type: 'integer',
-          description: 'Optional specific DOM nodeId to style inline.'
-        },
-        tabId: {
-          type: 'integer',
-          description: 'Optional tabId. Omit for active tab.'
-        }
-      },
-      required: ['css']
-    }
-  },
-  {
-    name: 'explore_links_in_tab_group',
-    description:
-      'Opens a list of linked URLs in managed background tabs grouped inside the shared "Webgent" tab group so the user can visually see them, reads each page DOM and text, saves raw page knowledge alongside each state node in the background store, and auto-closes the managed tabs when done (unless keepOpen=true). Ideal for reading multiple linked engineering blogs or documentation pages.',
-    parameters: {
-      type: 'object',
-      properties: {
-        urls: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'List of http/https URLs to open and read.'
-        },
-        reason: {
-          type: 'string',
-          description: 'Short explanation of what is being explored (shown in progress status).'
-        },
-        keepOpen: {
-          type: 'boolean',
-          description: 'Set true only if user asked to leave opened tabs open; default false closes each managed tab after reading.'
-        }
-      },
-      required: ['urls', 'reason']
-    }
-  },
-  {
-    name: 'save_page_knowledge',
-    description:
-      'Stores synthesized structured page knowledge (summary, keyFacts, tags) securely in the background service worker along the page state node.',
-    parameters: {
-      type: 'object',
-      properties: {
-        url: {
-          type: 'string',
-          description: 'URL of the page this knowledge describes.'
-        },
-        title: {
-          type: 'string',
-          description: 'Page title.'
-        },
-        summary: {
-          type: 'string',
-          description: 'Concise, accurate synthesis of the page.'
-        },
-        keyFacts: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Key facts, takeaways, metrics, or answers extracted from the page.'
-        },
-        tags: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Topic tags (e.g. ["engineering-blog", "architecture"]).'
-        },
-        tabId: {
-          type: 'integer',
-          description: 'Optional originating tabId.'
-        }
-      },
-      required: ['url', 'title', 'summary', 'keyFacts']
-    }
-  },
-  {
-    name: 'query_stored_knowledge',
-    description:
-      'Queries knowledge already stored along state nodes in the background service worker (including pages explored in closed managed tabs).',
-    parameters: {
-      type: 'object',
-      properties: {
-        query: {
-          type: 'string',
-          description: 'Optional search keywords.'
-        },
-        url: {
-          type: 'string',
-          description: 'Optional exact URL to look up.'
-        }
-      }
-    }
-  }
-];
+export { ADAPTIVE_PLAN_TOOLS, AGENT_TOOLS } from './toolDefinitions.js';
 
 export interface ToolExecutionContext {
   activeTabId: number;
@@ -377,18 +22,22 @@ export interface ToolExecutionContext {
   planNodeId?: string | null;
   signal: AbortSignal;
   onProgress: (phase: string, detail: string, managedCount?: number) => Promise<void>;
-  registerManagedTab: (tabId: number) => void;
+  registerManagedTab: (tabId: number, keepOpen?: boolean) => void;
   unregisterManagedTab: (tabId: number) => void;
 }
 
 export interface ToolExecutionOutcome {
   content: string;
   isError?: boolean;
+  scannedTabId?: number;
   urlsExplored?: string[];
   knowledgeSaved?: number;
-  artifactIds?: string[];
 }
 
+/**
+ * Executes a single browser, DOM, regex-extraction, or knowledge tool call on
+ * behalf of `AgentCoordinator`.
+ */
 export async function executeAgentTool(
   name: string,
   args: Record<string, unknown>,
@@ -420,12 +69,74 @@ export async function executeAgentTool(
       break;
     }
 
+    case 'open_tab': {
+      const explicitUrl = typeof args.url === 'string' ? args.url.trim() : '';
+      const query = typeof args.query === 'string' ? args.query.trim() : '';
+      const keepOpen = args.keepOpen !== false;
+      const targetUrl = explicitUrl
+        ? explicitUrl
+        : query
+          ? `https://www.google.com/search?q=${encodeURIComponent(query)}`
+          : '';
+      if (!targetUrl || !isScriptableUrl(targetUrl)) {
+        outcome = {
+          content: 'Provide a valid http/https url or non-empty search query for open_tab.',
+          isError: true
+        };
+        break;
+      }
+
+      await ctx.onProgress('Open', query || targetUrl, 1);
+      const { tabId } = await ctx.tabManager.openManagedTabInGroup({
+        url: targetUrl,
+        parentTabId: ctx.activeUrl ? ctx.activeTabId : null,
+        parentUrl: ctx.activeUrl,
+        windowId: ctx.activeWindowId,
+        activate: false
+      });
+      ctx.registerManagedTab(tabId, keepOpen);
+      await ctx.tabManager.waitForTabLoad(tabId);
+      const { graph } = await ctx.tabManager.scanTabDomWithArtifacts(tabId);
+      const simplifiedDom = await savePageContext(tabId, graph);
+      await ctx.sessionStore?.recordActionLedger({
+        tool: 'open_tab',
+        detail: `${targetUrl} -> tab #${tabId} (${keepOpen ? 'keepOpen' : 'temp'})`,
+        managedTabId: tabId
+      });
+      outcome = {
+        content: `OPENED MANAGED TAB #${tabId} (${keepOpen ? 'kept open' : 'temporary'})\n${simplifiedDom}`,
+        scannedTabId: tabId,
+        urlsExplored: [graph.url || targetUrl]
+      };
+      break;
+    }
+
+    case 'close_tab': {
+      const tabId = typeof args.tabId === 'number' ? args.tabId : -1;
+      const closed = await ctx.tabManager.closeManagedTab(tabId);
+      if (closed) {
+        ctx.unregisterManagedTab(tabId);
+        await ctx.sessionStore?.recordActionLedger({
+          tool: 'close_tab',
+          detail: `Closed managed tab #${tabId}`,
+          managedTabId: tabId
+        });
+      }
+      outcome = closed
+        ? { content: `Closed managed tab #${tabId}.` }
+        : {
+            content: `Cannot close tab #${tabId}: only agent-managed Webgent tabs can be closed.`,
+            isError: true
+          };
+      break;
+    }
+
     case 'scan_page': {
       const tabId = resolveTabId();
       await ctx.onProgress('Scan', `Reading DOM #${tabId}`);
       const { graph } = await ctx.tabManager.scanTabDomWithArtifacts(tabId);
       const simplifiedDom = await savePageContext(tabId, graph);
-      outcome = { content: simplifiedDom };
+      outcome = { content: simplifiedDom, scannedTabId: tabId };
       break;
     }
 
@@ -452,6 +163,82 @@ export async function executeAgentTool(
         highlight: args.highlight !== false
       });
       outcome = { content: JSON.stringify(res, null, 2), isError: !res.ok };
+      break;
+    }
+
+    case 'extract_page_data': {
+      const tabId = resolveTabId();
+      const pattern = typeof args.pattern === 'string' ? args.pattern : '';
+      if (!pattern) {
+        outcome = { content: 'Regex pattern is required.', isError: true };
+        break;
+      }
+      const flags = typeof args.flags === 'string' && args.flags ? args.flags : 'gi';
+      const target =
+        args.target === 'text' || args.target === 'links' ? args.target : 'all';
+      const limit =
+        typeof args.limit === 'number' ? Math.max(1, Math.min(50, args.limit)) : 25;
+
+      let re: RegExp;
+      try {
+        re = new RegExp(pattern, flags.includes('g') ? flags : `${flags}g`);
+      } catch (err) {
+        outcome = {
+          content: `Invalid regex "${pattern}": ${err instanceof Error ? err.message : String(err)}`,
+          isError: true
+        };
+        break;
+      }
+
+      const state = await ctx.store.getGraphSnapshot();
+      let graph = state.tabs[String(tabId)]?.domSubgraph ?? null;
+      if (!graph) {
+        const scanned = await ctx.tabManager.scanTabDomWithArtifacts(tabId);
+        graph = scanned.graph;
+      }
+
+      const matches: Array<{
+        source: string;
+        nodeId?: number;
+        match: string;
+        context: string;
+      }> = [];
+      if (target !== 'links') {
+        for (const block of graph.contentBlocks) {
+          re.lastIndex = 0;
+          let m: RegExpExecArray | null;
+          while ((m = re.exec(block.text)) !== null) {
+            matches.push({
+              source: 'text',
+              nodeId: block.nodeId,
+              match: m[0],
+              context: block.text.slice(0, 180)
+            });
+            if (matches.length >= limit) break;
+            if (m[0].length === 0) re.lastIndex += 1;
+          }
+          if (matches.length >= limit) break;
+        }
+      }
+      if (target !== 'text' && matches.length < limit) {
+        for (const link of graph.links) {
+          const combined = `${link.text} ${link.href}`;
+          re.lastIndex = 0;
+          const m = re.exec(combined);
+          if (m) {
+            matches.push({
+              source: 'link',
+              nodeId: link.nodeId,
+              match: m[0],
+              context: `${link.text} -> ${link.href}`
+            });
+            if (matches.length >= limit) break;
+          }
+        }
+      }
+      outcome = {
+        content: JSON.stringify({ tabId, count: matches.length, matches }, null, 2)
+      };
       break;
     }
 
@@ -491,6 +278,12 @@ export async function executeAgentTool(
       if (res.ok && res.urlChanged) {
         await ctx.tabManager.waitForTabLoad(tabId, 10000).catch(() => undefined);
       }
+      if (res.ok) {
+        await ctx.sessionStore?.recordActionLedger({
+          tool: 'click_element',
+          detail: `tab #${tabId} #${nodeId}: ${res.message}`
+        });
+      }
       const { beforeHtml: _b, afterHtml: _a, ...compactRes } = res;
       outcome = {
         content: JSON.stringify(compactRes, null, 2),
@@ -516,6 +309,12 @@ export async function executeAgentTool(
       };
       if (typeof args.submit === 'boolean') msg.submit = args.submit;
       const res = await ctx.tabManager.runTabAction(tabId, msg);
+      if (res.ok) {
+        await ctx.sessionStore?.recordActionLedger({
+          tool: 'edit_element',
+          detail: `tab #${tabId} #${nodeId}: ${res.message}`
+        });
+      }
       const { beforeHtml: _b, afterHtml: _a, ...compactRes } = res;
       outcome = {
         content: JSON.stringify(compactRes, null, 2),
@@ -541,6 +340,12 @@ export async function executeAgentTool(
       if (typeof args.targetNodeId === 'number') styleMsg.targetNodeId = args.targetNodeId;
 
       const res = await ctx.tabManager.runTabAction(tabId, styleMsg);
+      if (res.ok) {
+        await ctx.sessionStore?.recordActionLedger({
+          tool: 'apply_page_style',
+          detail: `tab #${tabId} ${styleMsg.styleId ?? 'inline'}: ${res.message}`
+        });
+      }
       const { beforeHtml: _b, afterHtml: _a, ...compactRes } = res;
       outcome = {
         content: JSON.stringify(compactRes, null, 2),
@@ -584,7 +389,6 @@ export async function executeAgentTool(
         status: 'ok' | 'error';
         excerpt?: string;
         sections?: KnowledgeSection[];
-        artifactIds?: string[];
         error?: string;
       }> = [];
 
@@ -611,7 +415,7 @@ export async function executeAgentTool(
               windowId: ctx.activeWindowId,
               activate: false
             });
-            ctx.registerManagedTab(tabId);
+            ctx.registerManagedTab(tabId, keepOpen);
             openedTabs.push({ url: targetUrl, tabId });
           } catch (err) {
             results.push({
@@ -637,7 +441,6 @@ export async function executeAgentTool(
                 });
               await savePageContext(tabId, graph);
 
-              // Fetch extra blocks if the article is long
               let extraBlocks = graph.contentBlocks;
               if (graph.contentBlocks.length >= 12) {
                 try {
@@ -788,6 +591,10 @@ export async function executeAgentTool(
   return outcome;
 }
 
+/**
+ * Formats a `CompressedDomGraph` into a compact, tree-structured representation
+ * using `#nodeId` handles so the agent can traverse and act on elements cleanly.
+ */
 export function formatCompressedDomForLLM(graph: CompressedDomGraph): string {
   const lines: string[] = [];
   lines.push(`PAGE: ${graph.title || '(untitled)'}`);
@@ -819,7 +626,6 @@ export function formatCompressedDomForLLM(graph: CompressedDomGraph): string {
     }
   }
 
-  // Include only content blocks not already represented in DOM_TREE nodes (capped compactly)
   const extraBlocks = graph.contentBlocks
     .filter((b) => !emittedNodeIds.has(b.nodeId))
     .slice(0, 10);

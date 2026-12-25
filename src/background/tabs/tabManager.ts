@@ -455,6 +455,20 @@ export class TabManager {
       await this.store.removeTab(tabId);
     }
   }
+
+  /** Closes a single tab ONLY if it belongs to the agent-managed Webgent tab group. */
+  async closeManagedTab(tabId: number): Promise<boolean> {
+    const group = await this.store.getAgentTabGroup();
+    const graph = await this.store.getGraphSnapshot();
+    const node = graph.tabs[String(tabId)];
+    const isManaged =
+      group.managedTabIds.includes(tabId) || Boolean(node?.isManaged);
+    if (!isManaged) {
+      return false;
+    }
+    await this.closeManagedTabs([tabId]);
+    return true;
+  }
 }
 
 function delay(ms: number): Promise<void> {

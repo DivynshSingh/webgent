@@ -1,8 +1,10 @@
 import type { ReactNode, RefObject } from 'react';
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef } from 'react';
+import ReactMarkdown from 'react-markdown';
 import { useRecoilState, useRecoilValue } from 'recoil';
-import type { ChatMessage, PlanNode, UiSnapshot } from '../../shared/types.js';
-import { sendToBg, useWebgentActions } from './actions.js';
+import remarkGfm from 'remark-gfm';
+import type { ChatMessage, PlanNode } from '../../shared/types.js';
+import { agentApi, useWebgentActions } from './actions.js';
 import {
   activeDrawerAtom,
   activeEmptyCueAtom,
@@ -31,9 +33,11 @@ function renderPlanTree(nodes: PlanNode[], depth: number): ReactNode[] {
           ? '[▶]'
           : n.status === 'decomposed'
             ? '[↳]'
-            : n.status === 'failed'
-              ? '[✕]'
-              : '[ ]';
+            : n.status === 'blocked_on_user'
+              ? '[⏸]'
+              : n.status === 'failed'
+                ? '[✕]'
+                : '[ ]';
 
     const statusCls =
       n.status === 'completed' ? ' done' : n.status === 'in_progress' ? ' active' : '';
@@ -77,6 +81,13 @@ const MessageItem = memo(function MessageItem({
 }: MessageItemProps) {
   const stepsOpen = defaultStepsOpen ? !isCollapsedOverride : isExpandedOverride;
 
+  const msgSpan =
+    msg.startedAt && msg.endedAt
+      ? ` [${msg.startedAt}→${msg.endedAt}${
+          typeof msg.durationMs === 'number' ? ` · ${msg.durationMs}ms` : ''
+        }]`
+      : '';
+
   return (
     <div className={`wg-msg ${msg.role}`}>
       {msg.role === 'assistant' && msg.steps && msg.steps.length > 0 && (
@@ -86,7 +97,7 @@ const MessageItem = memo(function MessageItem({
             className="wg-steps-toggle"
             onClick={() => onToggleSteps(msg.id)}
           >
-            {stepsOpen ? '▾' : '▸'} Steps ({msg.steps.length})
+            {stepsOpen ? '▾' : '▸'} Steps ({msg.steps.length}){msgSpan}
           </button>
           <div className={`wg-steps-list${stepsOpen ? '' : ' hidden'}`}>
             {msg.steps.map((s) => {
@@ -98,11 +109,14 @@ const MessageItem = memo(function MessageItem({
                     : s.status === 'failed'
                       ? '✕'
                       : '●';
+              const span =
+                s.startedAt && s.endedAt ? ` [${s.startedAt}→${s.endedAt}]` : '';
               const dur = typeof s.durationMs === 'number' ? ` (${s.durationMs}ms)` : '';
               return (
                 <div key={`${msg.id}-step-${s.index}`} className={`wg-step-line ${s.status}`}>
                   {s.index}. [{mark}] {s.title}
                   {s.detail ? ` — ${s.detail}` : ''}
+                  {span}
                   {dur}
                 </div>
               );
@@ -111,7 +125,24 @@ const MessageItem = memo(function MessageItem({
         </div>
       )}
 
-      <div>{msg.text}</div>
+      {msg.role === 'assistant' ? (
+        <div className="wg-md">
+          <ReactMarkdown
+            remarkPlugins={[remarkGfm]}
+            components={{
+              a: ({ href, children }) => (
+                <a href={href} target="_blank" rel="noopener noreferrer">
+                  {children}
+                </a>
+              )
+            }}
+          >
+            {msg.text}
+          </ReactMarkdown>
+        </div>
+      ) : (
+        <div>{msg.text}</div>
+      )}
 
       {msg.role === 'assistant' && msg.tip && msg.tip.status !== 'dismissed' && (
         <div className="wg-agent-tip">
@@ -163,18 +194,43 @@ const StatusStrip = memo(function StatusStrip({
 
   return (
     <div className="wg-status-strip">
-      <span className="wg-status-text">{status.statusText}</span>
+      <span className="wg-status-text">
+        {status.running && <span className="wg-spinner" aria-hidden="true" />}
+        {status.statusText}
+      </span>
       <div className="wg-strip-tabs">
+        <span
+          className={`wg-share-toggle-wrap${
+            status.currentTabSyncing
+              ? ` syncing${status.currentTabShared ? '' : ' is-muted'}`
+              : ''
+          }`}
+        >
+          <button
+            type="button"
+            className={`wg-tab-share-pill ${
+              status.currentTabShared ? 'shared' : 'muted'
+            }`}
+            disabled={!status.currentTabScriptable}
+            aria-pressed={status.currentTabShared}
+            title={
+              status.currentTabShared
+                ? 'Current tab shared with agent (click to mute)'
+                : 'Current tab not shared (click to share with agent)'
+            }
+            onClick={() => void actions.toggleCurrentTabSharedOptimistic()}
+          >
+            <span className="wg-tab-share-dot" />
+            {status.currentTabShared ? 'Tab: Shared' : 'Share Tab'}
+          </button>
+        </span>
         <button
           type="button"
           className={`wg-knowledge-btn${status.showSteps ? ' active' : ''}`}
           title="Toggle step visibility"
           onClick={() => {
-            void sendToBg({
-              type: 'TOGGLE_SHOW_STEPS',
-              showSteps: !status.showSteps
-            }).then((snap) => {
-              if (snap) actions.applySnapshotFromBg(snap as UiSnapshot);
+            void agentApi.setShowSteps(!status.showSteps).then((snap) => {
+              if (snap) actions.applySnapshotFromBg(snap);
             });
           }}
         >
@@ -274,11 +330,8 @@ const ActiveDrawer = memo(function ActiveDrawer({
                     type="button"
                     className="wg-mini-btn"
                     onClick={() => {
-                      void sendToBg({
-                        type: 'DELETE_SKILL',
-                        skillId: sk.id
-                      }).then((snap) => {
-                        if (snap) actions.applySnapshotFromBg(snap as UiSnapshot);
+                      void agentApi.deleteSkill(sk.id).then((snap) => {
+                        if (snap) actions.applySnapshotFromBg(snap);
                       });
                     }}
                   >
@@ -324,14 +377,11 @@ const MessageList = memo(function MessageList({
 
   const handleRespondSkillTip = useCallback(
     (messageId: string, skillId: string, action: 'accept' | 'dismiss') => {
-      void sendToBg({
-        type: 'RESPOND_SKILL_TIP',
-        messageId,
-        skillId,
-        action
-      }).then((snap) => {
-        if (snap) actions.applySnapshotFromBg(snap as UiSnapshot);
-      });
+      void agentApi
+        .respondSkillTip(messageId, skillId, action)
+        .then((snap) => {
+          if (snap) actions.applySnapshotFromBg(snap);
+        });
     },
     [actions]
   );
@@ -379,10 +429,17 @@ const LiveStepsStrip = memo(function LiveStepsStrip() {
                 : s.status === 'decomposed'
                   ? '↳'
                   : '✕';
+          const span = s.startedAt
+            ? ` [${s.startedAt}${s.endedAt ? `→${s.endedAt}` : ''}]`
+            : '';
           return (
             <div key={`live-${s.index}`} className={`wg-step-line ${s.status}`}>
+              {s.status === 'running' && (
+                <span className="wg-spinner" aria-hidden="true" />
+              )}
               {s.index}. [{mark}] {s.title}
               {s.detail ? ` — ${s.detail}` : ''}
+              {span}
             </div>
           );
         })}
@@ -431,7 +488,7 @@ const MessageComposer = memo(function MessageComposer({
         type="button"
         className="wg-btn danger"
         style={{ display: running ? 'inline-block' : 'none' }}
-        onClick={() => void sendToBg({ type: 'STOP_AGENT_TASK' })}
+        onClick={() => void agentApi.stopTask()}
       >
         Stop
       </button>

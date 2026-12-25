@@ -1,0 +1,479 @@
+import type { ToolDefinition } from '../llm/types.js';
+
+/**
+ * Adaptive planning & context-management tools allowing the agent to organize
+ * segregated steps, decompose stuck subtasks, roll back noisy intermediate turns
+ * via `complete_step`, pause cleanly on `ask_user`, and promote learned skills.
+ */
+export const ADAPTIVE_PLAN_TOOLS: ToolDefinition[] = [
+  {
+    name: 'update_plan',
+    description:
+      'Optional: create a minimal list of segregated steps ONLY for multi-step or multi-page tasks where each step produces output consumed by the next. Skip for simple direct answers.',
+    parameters: {
+      type: 'object',
+      properties: {
+        steps: {
+          type: 'array',
+          description: 'Minimal ordered list of segregated steps.',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string', description: 'Short 2-5 word step title.' },
+              goal: { type: 'string', description: 'What this step accomplishes.' },
+              successCriteria: {
+                type: 'string',
+                description: 'Observable output/state passed to the next step.'
+              }
+            },
+            required: ['title', 'goal']
+          }
+        }
+      },
+      required: ['steps']
+    }
+  },
+  {
+    name: 'decompose_step',
+    description:
+      'Breaks a complex or failing step into 2-4 focused sub-steps so you can resolve them inside a bounded scope before rolling up a clean conclusion.',
+    parameters: {
+      type: 'object',
+      properties: {
+        stepTitle: {
+          type: 'string',
+          description: 'Optional title of the step being split.'
+        },
+        reason: {
+          type: 'string',
+          description: 'Why finer breakdown is needed.'
+        },
+        substeps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string', description: 'Short sub-step title.' },
+              goal: { type: 'string', description: 'Concrete sub-goal.' },
+              successCriteria: { type: 'string', description: 'Completion condition.' }
+            },
+            required: ['title', 'goal']
+          }
+        }
+      },
+      required: ['reason', 'substeps']
+    }
+  },
+  {
+    name: 'complete_step',
+    description:
+      'Marks the active plan step or subtask done with a concise factual conclusion and rolls back verbose intermediate DOM scans/retries from working context so the next step starts clean.',
+    parameters: {
+      type: 'object',
+      properties: {
+        stepId: {
+          type: 'string',
+          description: 'Optional step ID; defaults to the active in-progress step.'
+        },
+        conclusion: {
+          type: 'string',
+          description: 'Factual findings/state output needed as input for subsequent steps.'
+        },
+        cleanupTabIds: {
+          type: 'array',
+          items: { type: 'integer' },
+          description: 'Optional managed temporary tabIds to close now that this step is finished.'
+        }
+      },
+      required: ['conclusion']
+    }
+  },
+  {
+    name: 'ask_user',
+    description:
+      'Pauses execution cleanly on the current step when missing required user info, private tab access, or confirmation for an irreversible submit/send action.',
+    parameters: {
+      type: 'object',
+      properties: {
+        question: {
+          type: 'string',
+          description: 'Clear question or action needed from the user before continuing.'
+        },
+        reason: {
+          type: 'string',
+          description: 'Why this step cannot be completed autonomously yet.'
+        }
+      },
+      required: ['question', 'reason']
+    }
+  },
+  {
+    name: 'use_tool_strategy',
+    description:
+      'Selects and records an existing Tool-Strategy or learned Skill (a reusable sequence of tools) to follow for this task.',
+    parameters: {
+      type: 'object',
+      properties: {
+        strategyId: {
+          type: 'string',
+          description: 'The ID of the Tool-Strategy or learned Skill to apply.'
+        }
+      },
+      required: ['strategyId']
+    }
+  },
+  {
+    name: 'propose_skill',
+    description:
+      'Drafts a reusable Skill / Tool-Strategy from a sequence of tools you just used so the user can choose to save it as a reusable tool at the end of your message.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: {
+          type: 'string',
+          description: 'Short 2-4 word skill name (e.g. "Dark Theme Page").'
+        },
+        description: {
+          type: 'string',
+          description: 'One-sentence description of what the skill does.'
+        },
+        steps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              tool: { type: 'string', description: 'Tool name used in the sequence.' },
+              purpose: { type: 'string', description: 'What this tool call accomplishes.' }
+            },
+            required: ['tool', 'purpose']
+          }
+        }
+      },
+      required: ['name', 'description', 'steps']
+    }
+  }
+];
+
+/**
+ * Browser DOM, navigation, regex extraction, and persistent page-knowledge tools.
+ * Public web/tab creation tools (`open_tab`, `explore_links_in_tab_group`) work
+ * even when zero existing user tabs are shared.
+ */
+export const AGENT_TOOLS: ToolDefinition[] = [
+  {
+    name: 'get_browser_graph',
+    description:
+      'Returns the shared tabs, active tab, open managed Webgent tabs, recent edges, and stored knowledge count.',
+    parameters: {
+      type: 'object',
+      properties: {}
+    }
+  },
+  {
+    name: 'open_tab',
+    description:
+      'Opens a brand-new tab inside the managed Webgent tab group for a URL or web search query, waits for load, scans its simplified DOM with nodeIds, and returns tabId + DOM_TREE. Works even when 0 user tabs are shared.',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description: 'Target http/https URL to open.'
+        },
+        query: {
+          type: 'string',
+          description: 'Web search query (used if url is omitted; opens a Google search tab).'
+        },
+        keepOpen: {
+          type: 'boolean',
+          description: 'Set true to keep the tab open after the task (default true for interactive tabs opened via open_tab; close later with close_tab when temporary).'
+        }
+      }
+    }
+  },
+  {
+    name: 'close_tab',
+    description:
+      'Closes a tab previously opened by the agent inside the managed Webgent tab group (cannot close private user tabs).',
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: {
+          type: 'integer',
+          description: 'Managed tabId to close.'
+        }
+      },
+      required: ['tabId']
+    }
+  },
+  {
+    name: 'scan_page',
+    description:
+      'Scans the DOM of a shared or agent-managed tab (defaults to active shared tab), excluding <canvas>, and returns a simplified DOM_TREE with #nodeIds.',
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: {
+          type: 'integer',
+          description: 'Optional target tabId. Omit for the active shared tab.'
+        }
+      }
+    }
+  },
+  {
+    name: 'read_page_content',
+    description:
+      'Reads paginated full text blocks from an already-scanned tab when a page has content beyond the initial DOM scan.',
+    parameters: {
+      type: 'object',
+      properties: {
+        tabId: {
+          type: 'integer',
+          description: 'Optional tabId. Omit for active tab.'
+        },
+        offset: {
+          type: 'integer',
+          description: 'Zero-based content block offset (default 0).'
+        },
+        limit: {
+          type: 'integer',
+          description: 'Number of blocks to fetch (1-80, default 30).'
+        }
+      }
+    }
+  },
+  {
+    name: 'find_on_page',
+    description:
+      'Searches DOM text, links, and form fields on a page for a query string, optionally scrolling to and highlighting matches.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Text or keyword to find on the page.'
+        },
+        highlight: {
+          type: 'boolean',
+          description: 'Whether to visually highlight and scroll to the first match (default true).'
+        },
+        tabId: {
+          type: 'integer',
+          description: 'Optional tabId. Omit for active tab.'
+        }
+      },
+      required: ['query']
+    }
+  },
+  {
+    name: 'extract_page_data',
+    description:
+      'Runs a regex pattern over readable text and/or links of a shared/managed tab (useful for scraping prices, specs, emails, dates, or matching URLs cleanly).',
+    parameters: {
+      type: 'object',
+      properties: {
+        pattern: {
+          type: 'string',
+          description: 'JavaScript regular expression source string (without surrounding slashes).'
+        },
+        flags: {
+          type: 'string',
+          description: 'Optional regex flags (e.g. "i" or "gi", default "gi").'
+        },
+        target: {
+          type: 'string',
+          enum: ['all', 'text', 'links'],
+          description: 'Search across readable text, links, or both (default "all").'
+        },
+        tabId: {
+          type: 'integer',
+          description: 'Optional tabId. Omit for active tab.'
+        },
+        limit: {
+          type: 'integer',
+          description: 'Maximum matches to return (1-50, default 25).'
+        }
+      },
+      required: ['pattern']
+    }
+  },
+  {
+    name: 'scroll_page',
+    description:
+      'Scrolls the page (up, down, top, bottom) or scrolls a specific nodeId into view for below-the-fold or lazy-loaded content.',
+    parameters: {
+      type: 'object',
+      properties: {
+        direction: {
+          type: 'string',
+          enum: ['up', 'down', 'top', 'bottom'],
+          description: 'Scroll direction when nodeId is not specified.'
+        },
+        amount: {
+          type: 'integer',
+          description: 'Optional pixel scroll distance.'
+        },
+        nodeId: {
+          type: 'integer',
+          description: 'Optional DOM nodeId to scroll into view.'
+        },
+        tabId: {
+          type: 'integer',
+          description: 'Optional tabId. Omit for active tab.'
+        }
+      }
+    }
+  },
+  {
+    name: 'click_element',
+    description:
+      'Clicks an interactive DOM element by its #nodeId from scan_page (never <canvas>).',
+    parameters: {
+      type: 'object',
+      properties: {
+        nodeId: {
+          type: 'integer',
+          description: 'Target element nodeId.'
+        },
+        tabId: {
+          type: 'integer',
+          description: 'Optional tabId. Omit for active tab.'
+        }
+      },
+      required: ['nodeId']
+    }
+  },
+  {
+    name: 'edit_element',
+    description:
+      'Edits text/value in an input, textarea, select, or contenteditable DOM element by #nodeId (never <canvas>).',
+    parameters: {
+      type: 'object',
+      properties: {
+        nodeId: {
+          type: 'integer',
+          description: 'Target editable element nodeId.'
+        },
+        value: {
+          type: 'string',
+          description: 'Text or option value to enter.'
+        },
+        submit: {
+          type: 'boolean',
+          description: 'Whether to press Enter / submit parent form after editing.'
+        },
+        tabId: {
+          type: 'integer',
+          description: 'Optional tabId. Omit for active tab.'
+        }
+      },
+      required: ['nodeId', 'value']
+    }
+  },
+  {
+    name: 'apply_page_style',
+    description:
+      'Applies CSS styling to a page (e.g. dark theme, readability tweaks, hiding elements) or inline style to a specific #nodeId.',
+    parameters: {
+      type: 'object',
+      properties: {
+        css: {
+          type: 'string',
+          description: 'CSS stylesheet rules (when targetNodeId is omitted) or inline declarations (when targetNodeId is set).'
+        },
+        styleId: {
+          type: 'string',
+          description: 'Optional style identifier such as "dark-theme".'
+        },
+        targetNodeId: {
+          type: 'integer',
+          description: 'Optional specific DOM nodeId to style inline.'
+        },
+        tabId: {
+          type: 'integer',
+          description: 'Optional tabId. Omit for active tab.'
+        }
+      },
+      required: ['css']
+    }
+  },
+  {
+    name: 'explore_links_in_tab_group',
+    description:
+      'Opens a batch of public http/https URLs in managed Webgent tabs, reads each simplified DOM/excerpt, saves page knowledge to the background store, and auto-closes temporary tabs (unless keepOpen=true). Works even with 0 shared user tabs.',
+    parameters: {
+      type: 'object',
+      properties: {
+        urls: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'List of http/https URLs to open and read.'
+        },
+        reason: {
+          type: 'string',
+          description: 'Short explanation of what is being explored.'
+        },
+        keepOpen: {
+          type: 'boolean',
+          description: 'Set true only if tabs should stay open; default false closes each temporary tab after reading.'
+        }
+      },
+      required: ['urls', 'reason']
+    }
+  },
+  {
+    name: 'save_page_knowledge',
+    description:
+      'Stores synthesized structured page knowledge (summary, keyFacts, tags) in the background service worker along the page node.',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description: 'URL of the page this knowledge describes.'
+        },
+        title: {
+          type: 'string',
+          description: 'Page title.'
+        },
+        summary: {
+          type: 'string',
+          description: 'Concise, accurate synthesis of the page.'
+        },
+        keyFacts: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Key facts, takeaways, metrics, or answers extracted from the page.'
+        },
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Topic tags (e.g. ["engineering-blog", "pricing"]).'
+        },
+        tabId: {
+          type: 'integer',
+          description: 'Optional originating tabId.'
+        }
+      },
+      required: ['url', 'title', 'summary', 'keyFacts']
+    }
+  },
+  {
+    name: 'query_stored_knowledge',
+    description:
+      'Queries knowledge already stored along state nodes in the background service worker (including pages explored in closed managed tabs).',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Optional search keywords.'
+        },
+        url: {
+          type: 'string',
+          description: 'Optional exact URL to look up.'
+        }
+      }
+    }
+  }
+];

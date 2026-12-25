@@ -388,10 +388,71 @@ ${CRT_TV_STYLES}
 }
 
 .wg-status-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   text-transform: uppercase;
+}
+
+@keyframes wg-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.wg-spinner {
+  width: 9px;
+  height: 9px;
+  border: 1.5px solid rgba(132, 204, 158, 0.25);
+  border-top-color: #84cc9e;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+  animation: wg-spin 0.75s linear infinite;
+}
+
+.wg-tab-share-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 3px;
+  padding: 1px 6px;
+  font-family: inherit;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.wg-tab-share-pill.muted {
+  border: 1px solid #6b3b3f;
+  background: #221416;
+  color: #d89297;
+}
+
+.wg-tab-share-pill.shared {
+  border: 1px solid #385744;
+  background: #14221a;
+  color: #84cc9e;
+}
+
+.wg-tab-share-pill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.wg-tab-share-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
 }
 
 .wg-knowledge-btn {
@@ -670,6 +731,109 @@ ${CRT_TV_STYLES}
   background: #16181c;
   border: 1px solid #282c33;
   color: #d7dade;
+  white-space: normal;
+}
+
+.wg-md > :first-child {
+  margin-top: 0;
+}
+
+.wg-md > :last-child {
+  margin-bottom: 0;
+}
+
+.wg-md p {
+  margin: 0 0 6px;
+}
+
+.wg-md h1,
+.wg-md h2,
+.wg-md h3,
+.wg-md h4 {
+  margin: 8px 0 4px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #eef1f5;
+  letter-spacing: 0.01em;
+}
+
+.wg-md h1 {
+  font-size: 13.5px;
+}
+
+.wg-md ul,
+.wg-md ol {
+  margin: 4px 0 6px;
+  padding-left: 18px;
+}
+
+.wg-md li {
+  margin: 2px 0;
+}
+
+.wg-md code {
+  font-family: "IBM Plex Mono", "JetBrains Mono", "SFMono-Regular", ui-monospace, monospace;
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 2px;
+  background: #0d0e11;
+  border: 1px solid #272b32;
+  color: #e4e7ec;
+}
+
+.wg-md pre {
+  margin: 6px 0;
+  padding: 7px 9px;
+  border-radius: 3px;
+  background: #0d0e11;
+  border: 1px solid #272b32;
+  overflow-x: auto;
+}
+
+.wg-md pre code {
+  border: none;
+  padding: 0;
+  background: transparent;
+}
+
+.wg-md blockquote {
+  margin: 6px 0;
+  padding: 2px 8px;
+  border-left: 2px solid #484d57;
+  color: #9ba1ab;
+}
+
+.wg-md a {
+  color: #84cc9e;
+  text-decoration: underline;
+  word-break: break-all;
+}
+
+.wg-md table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 6px 0;
+  font-size: 11.5px;
+}
+
+.wg-md th,
+.wg-md td {
+  border: 1px solid #2e3239;
+  padding: 4px 7px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.wg-md th {
+  background: #1f2228;
+  color: #eef1f5;
+  font-weight: 600;
+}
+
+.wg-md tr:nth-child(even) td {
+  background: rgba(255, 255, 255, 0.02);
 }
 
 .wg-msg.status {

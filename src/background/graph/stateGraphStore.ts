@@ -22,8 +22,9 @@ export type GraphChangedListener = (event: GraphChangedEvent) => Promise<void> |
 
 const GRAPH_STORAGE_KEY = 'webgent_state_graph_v1';
 const SESSION_CACHE_KEY = 'webgent_session_graph_cache_v1';
-const MAX_EDGES = 250;
-const MAX_KNOWLEDGE_ENTRIES = 120;
+const MAX_EDGES = 100;
+const MAX_KNOWLEDGE_ENTRIES = 60;
+const MAX_RUNTIME_DOM_SUBGRAPHS = 6;
 
 export interface BrowserTabLike {
   id?: number | undefined;
@@ -152,7 +153,38 @@ export class StateGraphStore {
     if (!current) return;
     current.updatedAt = Date.now();
 
-    const snapshot = structuredClone(current);
+    // Evict older cached DOM subgraphs from inactive tabs in runtime memory
+    const cachedTabs = Object.values(current.tabs).filter(
+      (t) => t.domSubgraph !== null && t.tabId !== current.activeTabId
+    );
+    if (cachedTabs.length > MAX_RUNTIME_DOM_SUBGRAPHS) {
+      cachedTabs.sort((a, b) => (a.lastScannedAt ?? 0) - (b.lastScannedAt ?? 0));
+      const excess = cachedTabs.length - MAX_RUNTIME_DOM_SUBGRAPHS;
+      for (let i = 0; i < excess; i += 1) {
+        cachedTabs[i]!.domSubgraph = null;
+      }
+    }
+
+    // Strip heavy domSubgraph payloads before writing graph metadata to local storage
+    const lightweightTabs: Record<string, TabStateNode> = {};
+    for (const [k, node] of Object.entries(current.tabs)) {
+      lightweightTabs[k] = {
+        ...node,
+        domSubgraph: null
+      };
+    }
+
+    const snapshot: BrowserStateGraph = {
+      ...current,
+      tabs: lightweightTabs,
+      knowledgeByUrl: structuredClone(current.knowledgeByUrl),
+      edges: structuredClone(current.edges),
+      agentTabGroup: {
+        ...current.agentTabGroup,
+        managedTabIds: [...current.agentTabGroup.managedTabIds]
+      },
+      sharedTabIds: [...(current.sharedTabIds ?? [])]
+    };
     this.persistChain = this.persistChain
       .then(async () => {
         await browser.storage.local.set({ [GRAPH_STORAGE_KEY]: snapshot });
@@ -216,6 +248,9 @@ export class StateGraphStore {
 
   async syncOpenTabs(openTabs: BrowserTabLike[]): Promise<BrowserStateGraph> {
     const graph = await this.ensureLoaded();
+    const prevOpenCount = graph.openTabCount;
+    const prevSharedCount = (graph.sharedTabIds ?? []).length;
+    const prevManagedCount = graph.agentTabGroup.managedTabIds.length;
     const numericOpenTabs = openTabs.filter(
       (t): t is BrowserTabLike & { id: number } => typeof t.id === 'number'
     );
@@ -331,6 +366,15 @@ export class StateGraphStore {
 
     if (graph.activeTabId !== null && !this.isAccessibleInGraph(graph, graph.activeTabId)) {
       graph.activeTabId = null;
+    }
+
+    if (
+      changes.length === 0 &&
+      prevOpenCount === graph.openTabCount &&
+      prevSharedCount === (graph.sharedTabIds ?? []).length &&
+      prevManagedCount === graph.agentTabGroup.managedTabIds.length
+    ) {
+      return graph;
     }
 
     await this.persist();
@@ -915,7 +959,12 @@ export class StateGraphStore {
       tabs,
       sharedTabCount: sharedSet.size,
       excludedTabCount: Math.max(0, openCount - sharedSet.size),
-      recentEdges: graph.edges.slice(-25),
+      recentEdges: graph.edges.slice(-6).map((e) => ({
+        ...e,
+        fromUrl: e.fromUrl.length > 140 ? `${e.fromUrl.slice(0, 137)}...` : e.fromUrl,
+        toUrl: e.toUrl.length > 140 ? `${e.toUrl.slice(0, 137)}...` : e.toUrl,
+        linkText: e.linkText.length > 100 ? `${e.linkText.slice(0, 97)}...` : e.linkText
+      })),
       storedKnowledgeCount: Object.keys(graph.knowledgeByUrl).length
     };
   }
