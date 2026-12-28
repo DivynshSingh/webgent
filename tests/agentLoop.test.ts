@@ -373,16 +373,20 @@ describe('AgentCoordinator adaptive loop, dynamic planning, skills & traces', ()
     // Proposed skill tip attached at end of message
     expect(assistantMsg.tip?.kind).toBe('promote_skill');
     expect(assistantMsg.tip?.status).toBe('pending');
+    if (assistantMsg.tip?.kind !== 'promote_skill') {
+      throw new Error('Expected promote_skill tip');
+    }
+    const skillId = assistantMsg.tip.skillId;
 
     // User approves the tip -> promoted to available reusable skills
     const afterApprove = await coordinator.respondToSkillTip(
       assistantMsg.id,
-      assistantMsg.tip!.skillId,
+      skillId,
       'accept'
     );
     expect(
       afterApprove.skills?.some(
-        (s) => s.id === assistantMsg.tip!.skillId && s.status === 'approved'
+        (s) => s.id === skillId && s.status === 'approved'
       )
     ).toBe(true);
 
@@ -886,6 +890,220 @@ describe('AgentCoordinator adaptive loop, dynamic planning, skills & traces', ()
     // Tool suggestion stored cleanly for Options > Capabilities
     const suggestions = await suggestionStore.listSuggestions();
     expect(suggestions.some((s) => s.name === 'calculator')).toBe(true);
+  });
+
+  it('keeps tabs open when budget runs out, supports repeating 1.5x budget extension, and purges tabs only when accomplished', async () => {
+    await saveSettings({
+      provider: 'subq-savant',
+      invokeUrl: 'https://api.subq.ai/v1/chat/completions',
+      model: 'subq-savant-1.5',
+      apiKey: 'subq-test-key',
+      maxSteps: 2,
+      maxCrawlPages: 5,
+      temperature: 1,
+      topP: 1,
+      maxTokens: 2048,
+      stream: false,
+      reasoningEffort: 'high',
+      hoverExpand: false,
+      crtSize: 72,
+      showSteps: true
+    });
+
+    mocks.nextCreatedId = 310;
+    let callCount = 0;
+    globalThis.fetch = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return jsonResponse({
+          tool_calls: [
+            {
+              id: 'tc-form-open',
+              function: {
+                name: 'open_tab',
+                arguments: JSON.stringify({
+                  url: 'https://docs.google.com/forms/d/test/edit',
+                  keepOpen: true
+                })
+              }
+            }
+          ]
+        });
+      }
+      if (callCount === 2) {
+        // Step 2 of 2 executes a tool call and exhausts the 2-step budget without final answer
+        return jsonResponse({
+          tool_calls: [
+            {
+              id: 'tc-form-scan',
+              function: {
+                name: 'scan_page',
+                arguments: JSON.stringify({ tabId: 310 })
+              }
+            }
+          ]
+        });
+      }
+      // Resumed run (budget 3): finishes cleanly on step 3
+      if (callCount === 3) {
+        return jsonResponse({
+          tool_calls: [
+            {
+              id: 'tc-form-scroll',
+              function: {
+                name: 'scroll_page',
+                arguments: JSON.stringify({ tabId: 310, direction: 'down' })
+              }
+            }
+          ]
+        });
+      }
+      return jsonResponse({
+        content: 'Google Form completed with all requested fields.'
+      });
+    }) as unknown as typeof fetch;
+
+    const store = new StateGraphStore();
+    const sessionStore = new SessionStore();
+    const skillStore = new SkillStore();
+    const tabManager = new TabManager(store, sessionStore);
+    await tabManager.setTabShared(7, true);
+    const coordinator = new AgentCoordinator(
+      store,
+      tabManager,
+      new NvidiaNimClient(),
+      sessionStore,
+      skillStore
+    );
+
+    await coordinator.runTask('Create a Google Form', {
+      id: 7,
+      windowId: 1,
+      url: 'https://example.org/docs'
+    });
+
+    await vi.waitFor(async () => {
+      const snap = await coordinator.getUiSnapshot('https://example.org/docs', 7);
+      expect(snap.runState.running).toBe(false);
+      expect(snap.messages.some((m) => m.role === 'assistant')).toBe(true);
+    });
+
+    // Tab #310 MUST remain open when budget runs out!
+    expect(mocks.tabs.has(310)).toBe(true);
+    const snapBudget = await coordinator.getUiSnapshot('https://example.org/docs', 7);
+    const budgetMsg = snapBudget.messages.find((m) => m.role === 'assistant')!;
+    expect(budgetMsg.steps?.length).toBeGreaterThanOrEqual(2);
+    expect(budgetMsg.text).toContain('Budget ran out (2/2 steps)');
+    expect(budgetMsg.text).not.toContain('Steps taken so far:');
+    expect(budgetMsg.text).not.toContain('1. open_tab');
+    expect(budgetMsg.text).toContain('#310');
+    expect(budgetMsg.tip?.kind).toBe('increase_budget');
+    if (budgetMsg.tip?.kind === 'increase_budget') {
+      expect(budgetMsg.tip.currentBudget).toBe(2);
+      expect(budgetMsg.tip.nextBudget).toBe(3); // ceil(2 * 1.5) = 3
+    }
+
+    // User accepts 1.5x budget tip -> task continues with 3 steps and purges tabs ONLY once accomplished
+    const resumedSnap = await coordinator.respondToBudgetTip(
+      budgetMsg.id,
+      3,
+      'accept',
+      { id: 7, windowId: 1, url: 'https://example.org/docs' }
+    );
+    expect(resumedSnap.runState.maxSteps).toBe(3);
+
+    await vi.waitFor(async () => {
+      const snap = await coordinator.getUiSnapshot('https://example.org/docs', 7);
+      expect(snap.runState.running).toBe(false);
+      expect(snap.messages.filter((m) => m.role === 'assistant')).toHaveLength(2);
+    });
+
+    expect(mocks.tabs.has(310)).toBe(false);
+    const finalSnap = await coordinator.getUiSnapshot('https://example.org/docs', 7);
+    expect(
+      finalSnap.messages.some(
+        (m) => m.role === 'status' && m.text.includes('All agent-opened tabs purged')
+      )
+    ).toBe(true);
+  });
+
+  it('never outputs "Completed." or closes agent tabs when model returns empty output or user stops task', async () => {
+    await saveSettings({
+      provider: 'subq-savant',
+      invokeUrl: 'https://api.subq.ai/v1/chat/completions',
+      model: 'subq-savant-1.5',
+      apiKey: 'subq-test-key',
+      maxSteps: 6,
+      maxCrawlPages: 5,
+      temperature: 1,
+      topP: 1,
+      maxTokens: 2048,
+      stream: false,
+      reasoningEffort: 'high',
+      hoverExpand: false,
+      crtSize: 72,
+      showSteps: true
+    });
+
+    mocks.nextCreatedId = 320;
+    let callCount = 0;
+    globalThis.fetch = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return jsonResponse({
+          tool_calls: [
+            {
+              id: 'tc-open-empty-case',
+              function: {
+                name: 'open_tab',
+                arguments: JSON.stringify({
+                  url: 'https://example.org/work',
+                  keepOpen: true
+                })
+              }
+            }
+          ]
+        });
+      }
+      // Step 2 and Step 3 nudge both yield empty model text & no tool calls
+      return jsonResponse({ content: '' });
+    }) as unknown as typeof fetch;
+
+    const store = new StateGraphStore();
+    const sessionStore = new SessionStore();
+    const skillStore = new SkillStore();
+    const tabManager = new TabManager(store, sessionStore);
+    await tabManager.setTabShared(7, true);
+    const coordinator = new AgentCoordinator(
+      store,
+      tabManager,
+      new NvidiaNimClient(),
+      sessionStore,
+      skillStore
+    );
+
+    await coordinator.runTask('Build summary table', {
+      id: 7,
+      windowId: 1,
+      url: 'https://example.org/docs'
+    });
+
+    await vi.waitFor(async () => {
+      const snap = await coordinator.getUiSnapshot('https://example.org/docs', 7);
+      expect(snap.runState.running).toBe(false);
+      expect(snap.messages.some((m) => m.role === 'assistant')).toBe(true);
+    });
+
+    const snap = await coordinator.getUiSnapshot('https://example.org/docs', 7);
+    const assistantMsg = snap.messages.find((m) => m.role === 'assistant')!;
+    expect(assistantMsg.text).not.toBe('Completed.');
+    expect(assistantMsg.text).toContain('Task incomplete');
+    // Incomplete stop must NOT close tab #320
+    expect(mocks.tabs.has(320)).toBe(true);
+
+    // Stopping an active task also preserves agent-opened tabs
+    await coordinator.stopActiveTask();
+    expect(mocks.tabs.has(320)).toBe(true);
   });
 });
 

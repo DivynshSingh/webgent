@@ -48,6 +48,8 @@ export async function sendToBg(message: ContentToBgMessage): Promise<unknown> {
       return agentApi.deleteSession(message.sessionId);
     case 'RESPOND_SKILL_TIP':
       return agentApi.respondSkillTip(message.messageId, message.skillId, message.action);
+    case 'RESPOND_BUDGET_TIP':
+      return agentApi.respondBudgetTip(message.messageId, message.nextBudget, message.action);
     case 'DELETE_SKILL':
       return agentApi.deleteSkill(message.skillId);
     case 'TOGGLE_SHOW_STEPS':

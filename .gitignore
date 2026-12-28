@@ -3,4 +3,3 @@ dist/
 dist-firefox/
 *.tsbuildinfo
 .DS_Store
-AgentTraceLogs/

@@ -3,7 +3,7 @@ import { memo, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { useRecoilState, useRecoilValue, useSetRecoilState } from 'recoil';
 import type { UiSnapshot } from '../../shared/types.js';
-import { useWebgentActions } from './actions.js';
+import { agentApi, useWebgentActions } from './actions.js';
 import { CardHeader } from './CardHeader.js';
 import { ChatView } from './ChatView.js';
 import { CrtTvWidget } from './CrtTvWidget.js';
@@ -171,11 +171,16 @@ export function WebgentApp({ shadowRootRef, hostEl, bridge }: WebgentAppProps) {
     (nextExpanded: boolean, focusInput = true) => {
       clearTimers();
       setExpandedState(nextExpanded);
-      if (nextExpanded && focusInput && mainViewRef.current === 'chat') {
-        window.setTimeout(() => inputElRef.current?.focus(), 20);
+      if (nextExpanded) {
+        void agentApi.getUiState().then((snap) => {
+          if (snap) actions.applySnapshotFromBg(snap);
+        });
+        if (focusInput && mainViewRef.current === 'chat') {
+          window.setTimeout(() => inputElRef.current?.focus(), 20);
+        }
       }
     },
-    [clearTimers, setExpandedState]
+    [actions, clearTimers, setExpandedState]
   );
 
   const scheduleAutoCollapse = useCallback(() => {

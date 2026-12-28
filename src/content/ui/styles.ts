@@ -581,20 +581,21 @@ ${CRT_TV_STYLES}
   display: none;
 }
 
-.wg-live-steps {
-  position: relative;
-  z-index: 3;
-  padding: 6px 11px;
-  background: #101215;
-  border-top: 1px solid #22252b;
-  max-height: 112px;
-  overflow-y: auto;
-  font-size: 10.5px;
-  flex-shrink: 0;
+.wg-pre-response-msg {
+  width: 96%;
+  border-color: #2f3b35;
 }
 
-.wg-live-steps.hidden {
-  display: none;
+.wg-steps-box.wg-live-steps {
+  margin-bottom: 0;
+  border-color: #2a3530;
+}
+
+.wg-live-steps-list {
+  max-height: 180px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #2c3037 transparent;
 }
 
 .wg-step-line {
@@ -1278,11 +1279,5 @@ ${CRT_TV_STYLES}
 
 .wg-loader-wave > span:nth-child(3) {
   animation-delay: 0.32s;
-}
-
-.wg-waiting-label {
-  font-size: 10.5px;
-  letter-spacing: 0.08em;
-  color: #8c969f;
 }
 `;

@@ -1159,6 +1159,95 @@ describe('WebgentCardUI + CrtTvWidget', () => {
 
     const loader = capturedShadow!.querySelector('[data-testid="wg-waiting-loader"]');
     expect(loader).not.toBeNull();
-    expect(loader?.textContent).toContain('~...~');
+    expect(loader?.textContent).not.toContain('~...~');
+    expect(loader?.querySelectorAll('.wg-loader-wave > span').length).toBe(3);
+  });
+
+  it('hides the 3 green dots loader as soon as the first step appears and renders live steps in the pre-response box', () => {
+    const stepActiveSnap: UiSnapshot = {
+      ...makeSnapshot({ maxSteps: 10, showSteps: false }),
+      runState: {
+        runId: 'run-steps-live',
+        running: true,
+        phase: 'Run',
+        detail: 'Step 1',
+        step: 1,
+        maxSteps: 10,
+        activeManagedTabs: 0,
+        liveSteps: [
+          {
+            index: 1,
+            kind: 'tool',
+            toolName: 'scan_page',
+            title: 'scan_page',
+            detail: 'Scanning form fields',
+            status: 'running',
+            startedAt: '12:00:01'
+          }
+        ],
+        startedAt: Date.now(),
+        updatedAt: Date.now()
+      },
+      messages: [
+        {
+          id: 'u-live',
+          role: 'user',
+          text: 'Fill the form',
+          timestamp: Date.now()
+        }
+      ]
+    };
+
+    mountCard(stepActiveSnap, true);
+
+    expect(capturedShadow!.querySelector('[data-testid="wg-waiting-loader"]')).toBeNull();
+    const preResponseBox = capturedShadow!.querySelector(
+      '.wg-messages [data-testid="wg-pre-response-box"]'
+    );
+    expect(preResponseBox).not.toBeNull();
+    const liveStepsEl = preResponseBox?.querySelector('[data-testid="wg-live-steps"]');
+    expect(liveStepsEl).not.toBeNull();
+    expect(liveStepsEl?.textContent).toContain('scan_page');
+    expect(liveStepsEl?.textContent).toContain('Scanning form fields');
+  });
+
+  it('renders increase_budget 1.5x prompt in chat and dispatches RESPOND_BUDGET_TIP on click', async () => {
+    const budgetSnap: UiSnapshot = {
+      ...makeSnapshot({ maxSteps: 10 }),
+      messages: [
+        {
+          id: 'a-budget',
+          role: 'assistant',
+          text: '**Budget ran out (10/10 steps)** — task not yet accomplished.',
+          timestamp: Date.now(),
+          tip: {
+            kind: 'increase_budget',
+            currentBudget: 10,
+            nextBudget: 15,
+            promptText: 'Continue this task with 15 steps (1.5x)?',
+            status: 'pending'
+          }
+        }
+      ]
+    };
+
+    mountCard(budgetSnap, true);
+
+    const buttons = Array.from(capturedShadow!.querySelectorAll('.wg-agent-tip button'));
+    const acceptBtn = buttons.find((b) =>
+      b.textContent?.includes('Continue (15 steps · 1.5x)')
+    ) as HTMLButtonElement | undefined;
+    expect(acceptBtn).toBeDefined();
+
+    await act(async () => {
+      acceptBtn!.click();
+    });
+
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      type: 'RESPOND_BUDGET_TIP',
+      messageId: 'a-budget',
+      nextBudget: 15,
+      action: 'accept'
+    });
   });
 });

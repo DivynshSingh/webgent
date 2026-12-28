@@ -1,5 +1,5 @@
 import type { ReactNode, RefObject } from 'react';
-import { Fragment, memo, useCallback, useEffect, useMemo, useRef } from 'react';
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { useRecoilState, useRecoilValue } from 'recoil';
 import remarkGfm from 'remark-gfm';
@@ -70,6 +70,11 @@ interface MessageItemProps {
     skillId: string,
     action: 'accept' | 'dismiss'
   ) => void;
+  onRespondBudgetTip: (
+    messageId: string,
+    nextBudget: number,
+    action: 'accept' | 'dismiss'
+  ) => void;
 }
 
 const MessageItem = memo(function MessageItem({
@@ -78,7 +83,8 @@ const MessageItem = memo(function MessageItem({
   isExpandedOverride,
   isCollapsedOverride,
   onToggleSteps,
-  onRespondSkillTip
+  onRespondSkillTip,
+  onRespondBudgetTip
 }: MessageItemProps) {
   const stepsOpen = defaultStepsOpen ? !isCollapsedOverride : isExpandedOverride;
 
@@ -147,32 +153,79 @@ const MessageItem = memo(function MessageItem({
 
       {msg.role === 'assistant' && msg.tip && msg.tip.status !== 'dismissed' && (
         <div className="wg-agent-tip">
-          <div className="wg-tip-head">Agent Tip // Skill</div>
-          <div>
-            {msg.tip.status === 'accepted'
-              ? `Saved skill: ${msg.tip.name}`
-              : msg.tip.promptText}
-          </div>
-          <div className="wg-tip-chain">
-            {msg.tip.toolSequence.map((t) => t.tool).join(' → ')}
-          </div>
-          {msg.tip.status === 'pending' && (
-            <div className="wg-tip-actions">
-              <button
-                type="button"
-                className="wg-mini-btn"
-                onClick={() => onRespondSkillTip(msg.id, msg.tip!.skillId, 'accept')}
-              >
-                Save Skill
-              </button>
-              <button
-                type="button"
-                className="wg-mini-btn"
-                onClick={() => onRespondSkillTip(msg.id, msg.tip!.skillId, 'dismiss')}
-              >
-                Dismiss
-              </button>
-            </div>
+          {msg.tip.kind === 'promote_skill' ? (
+            <>
+              <div className="wg-tip-head">Agent Tip // Skill</div>
+              <div>
+                {msg.tip.status === 'accepted'
+                  ? `Saved skill: ${msg.tip.name}`
+                  : msg.tip.promptText}
+              </div>
+              <div className="wg-tip-chain">
+                {msg.tip.toolSequence.map((t) => t.tool).join(' → ')}
+              </div>
+              {msg.tip.status === 'pending' && (
+                <div className="wg-tip-actions">
+                  <button
+                    type="button"
+                    className="wg-mini-btn"
+                    onClick={() =>
+                      onRespondSkillTip(msg.id, msg.tip!.kind === 'promote_skill' ? msg.tip!.skillId : '', 'accept')
+                    }
+                  >
+                    Save Skill
+                  </button>
+                  <button
+                    type="button"
+                    className="wg-mini-btn"
+                    onClick={() =>
+                      onRespondSkillTip(msg.id, msg.tip!.kind === 'promote_skill' ? msg.tip!.skillId : '', 'dismiss')
+                    }
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <div className="wg-tip-head">Agent Tip // Budget</div>
+              <div>
+                {msg.tip.status === 'accepted'
+                  ? `Continuing with ${msg.tip.nextBudget} steps.`
+                  : msg.tip.promptText}
+              </div>
+              {msg.tip.status === 'pending' && (
+                <div className="wg-tip-actions" style={{ marginTop: '6px' }}>
+                  <button
+                    type="button"
+                    className="wg-mini-btn"
+                    onClick={() =>
+                      onRespondBudgetTip(
+                        msg.id,
+                        msg.tip!.kind === 'increase_budget' ? msg.tip!.nextBudget : 24,
+                        'accept'
+                      )
+                    }
+                  >
+                    {`Continue (${msg.tip.nextBudget} steps · 1.5x)`}
+                  </button>
+                  <button
+                    type="button"
+                    className="wg-mini-btn"
+                    onClick={() =>
+                      onRespondBudgetTip(
+                        msg.id,
+                        msg.tip!.kind === 'increase_budget' ? msg.tip!.nextBudget : 24,
+                        'dismiss'
+                      )
+                    }
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
@@ -348,6 +401,75 @@ const ActiveDrawer = memo(function ActiveDrawer({
   );
 });
 
+const LivePreResponseBox = memo(function LivePreResponseBox() {
+  const { running, visible, phase, steps } = useRecoilValue(liveStepsSelector);
+  const [collapsed, setCollapsed] = useState(false);
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!running) {
+      setCollapsed(false);
+    }
+  }, [running]);
+
+  useEffect(() => {
+    if (visible && !collapsed && listRef.current) {
+      listRef.current.scrollTop = listRef.current.scrollHeight;
+    }
+  }, [visible, collapsed, steps.length]);
+
+  if (!visible) return null;
+
+  const hasRunningStep = steps.some((s) => s.status === 'running');
+
+  return (
+    <div
+      className="wg-msg assistant wg-pre-response-msg"
+      data-testid="wg-pre-response-box"
+      aria-live="polite"
+    >
+      <div className="wg-steps-box wg-live-steps" data-testid="wg-live-steps">
+        <button
+          type="button"
+          className="wg-steps-toggle"
+          onClick={() => setCollapsed((prev) => !prev)}
+        >
+          {!hasRunningStep && <span className="wg-spinner" aria-hidden="true" />}
+          {collapsed ? '▸' : '▾'} {phase} • Steps ({steps.length})
+        </button>
+        <div
+          ref={listRef}
+          className={`wg-steps-list wg-live-steps-list${collapsed ? ' hidden' : ''}`}
+        >
+          {steps.map((s) => {
+            const mark =
+              s.status === 'running'
+                ? '●'
+                : s.status === 'completed'
+                  ? '✓'
+                  : s.status === 'decomposed'
+                    ? '↳'
+                    : '✕';
+            const span = s.startedAt
+              ? ` [${s.startedAt}${s.endedAt ? `→${s.endedAt}` : ''}]`
+              : '';
+            return (
+              <div key={`live-${s.index}`} className={`wg-step-line ${s.status}`}>
+                {s.status === 'running' && (
+                  <span className="wg-spinner" aria-hidden="true" />
+                )}
+                {s.index}. [{mark}] {s.title}
+                {s.detail ? ` — ${s.detail}` : ''}
+                {span}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+});
+
 const MessageList = memo(function MessageList({
   shadowRootRef
 }: {
@@ -355,6 +477,7 @@ const MessageList = memo(function MessageList({
 }) {
   const messages = useRecoilValue(chatMessagesSelector);
   const waitingForReply = useRecoilValue(isWaitingForReplySelector);
+  const liveSteps = useRecoilValue(liveStepsSelector);
   const showSteps = useRecoilValue(showStepsSelector);
   const emptyCue = useRecoilValue(activeEmptyCueAtom);
   const expandedStepIdsList = useRecoilValue(expandedStepMsgIdsAtom);
@@ -370,7 +493,7 @@ const MessageList = memo(function MessageList({
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [messages, waitingForReply]);
+  }, [messages, waitingForReply, liveSteps.steps]);
 
   const handleToggleSteps = useCallback(
     (id: string) => actions.toggleMessageSteps(id),
@@ -388,9 +511,20 @@ const MessageList = memo(function MessageList({
     [actions]
   );
 
+  const handleRespondBudgetTip = useCallback(
+    (messageId: string, nextBudget: number, action: 'accept' | 'dismiss') => {
+      void agentApi
+        .respondBudgetTip(messageId, nextBudget, action)
+        .then((snap) => {
+          if (snap) actions.applySnapshotFromBg(snap);
+        });
+    },
+    [actions]
+  );
+
   return (
     <div ref={messagesElRef} className="wg-messages">
-      {messages.length === 0 && !waitingForReply ? (
+      {messages.length === 0 && !waitingForReply && !liveSteps.visible ? (
         <div className="wg-empty">{emptyCue}</div>
       ) : (
         <>
@@ -403,12 +537,14 @@ const MessageList = memo(function MessageList({
               isCollapsedOverride={collapsedStepIds.has(msg.id)}
               onToggleSteps={handleToggleSteps}
               onRespondSkillTip={handleRespondSkillTip}
+              onRespondBudgetTip={handleRespondBudgetTip}
             />
           ))}
           {waitingForReply && (
             <div
               className="wg-msg assistant wg-waiting-msg"
               data-testid="wg-waiting-loader"
+              aria-label="Waiting for response"
               aria-live="polite"
             >
               <span className="wg-loader-wave" aria-hidden="true">
@@ -416,51 +552,11 @@ const MessageList = memo(function MessageList({
                 <span />
                 <span />
               </span>
-              <span className="wg-waiting-label">~...~</span>
             </div>
           )}
+          <LivePreResponseBox />
         </>
       )}
-    </div>
-  );
-});
-
-const LiveStepsStrip = memo(function LiveStepsStrip() {
-  const { visible, steps } = useRecoilValue(liveStepsSelector);
-  const listRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (visible && listRef.current) {
-      listRef.current.scrollTop = listRef.current.scrollHeight;
-    }
-  }, [visible, steps.length]);
-
-  return (
-    <div ref={listRef} className={`wg-live-steps${visible ? '' : ' hidden'}`}>
-      {visible &&
-        steps.map((s) => {
-          const mark =
-            s.status === 'running'
-              ? '●'
-              : s.status === 'completed'
-                ? '✓'
-                : s.status === 'decomposed'
-                  ? '↳'
-                  : '✕';
-          const span = s.startedAt
-            ? ` [${s.startedAt}${s.endedAt ? `→${s.endedAt}` : ''}]`
-            : '';
-          return (
-            <div key={`live-${s.index}`} className={`wg-step-line ${s.status}`}>
-              {s.status === 'running' && (
-                <span className="wg-spinner" aria-hidden="true" />
-              )}
-              {s.index}. [{mark}] {s.title}
-              {s.detail ? ` — ${s.detail}` : ''}
-              {span}
-            </div>
-          );
-        })}
     </div>
   );
 });
@@ -541,7 +637,6 @@ export const ChatView = memo(function ChatView({
       <StatusStrip shadowRootRef={shadowRootRef} />
       <ActiveDrawer shadowRootRef={shadowRootRef} />
       <MessageList shadowRootRef={shadowRootRef} />
-      <LiveStepsStrip />
       <MessageComposer
         shadowRootRef={shadowRootRef}
         inputElRef={inputElRef}

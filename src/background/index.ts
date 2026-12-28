@@ -65,14 +65,32 @@ browser.tabs.onCreated.addListener((tab) => {
 });
 
 browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const tabUrl = changeInfo.url ?? tab.url ?? '';
   void store.upsertTab({
     tabId,
     windowId: tab.windowId ?? -1,
     groupId: (tab as unknown as { groupId?: number }).groupId ?? null,
-    url: changeInfo.url ?? tab.url ?? '',
+    url: tabUrl,
     title: changeInfo.title ?? tab.title ?? '',
     status: changeInfo.status === 'loading' ? 'loading' : 'ready'
   });
+
+  if (
+    changeInfo.status === 'complete' &&
+    tab.active &&
+    isScriptableUrl(tabUrl) &&
+    coordinator.isRunning()
+  ) {
+    void (async () => {
+      const snap = await coordinator.getUiSnapshot(tabUrl, tabId);
+      await browser.tabs
+        .sendMessage(tabId, {
+          type: 'UI_STATE_SYNC',
+          snapshot: snap
+        } satisfies BgToContentMessage)
+        .catch(() => undefined);
+    })();
+  }
 });
 
 browser.tabs.onRemoved.addListener((tabId) => {
@@ -233,6 +251,21 @@ browser.runtime.onMessage.addListener((rawMsg: unknown, sender: Runtime.MessageS
 
     case 'RESPOND_SKILL_TIP':
       return coordinator.respondToSkillTip(msg.messageId, msg.skillId, msg.action);
+
+    case 'RESPOND_BUDGET_TIP': {
+      const senderTabInfo: { id?: number; windowId?: number; url?: string } = {};
+      if (typeof sender.tab?.id === 'number') senderTabInfo.id = sender.tab.id;
+      if (typeof sender.tab?.windowId === 'number') {
+        senderTabInfo.windowId = sender.tab.windowId;
+      }
+      if (typeof sender.tab?.url === 'string') senderTabInfo.url = sender.tab.url;
+      return coordinator.respondToBudgetTip(
+        msg.messageId,
+        msg.nextBudget,
+        msg.action,
+        senderTabInfo
+      );
+    }
 
     case 'DELETE_SKILL':
       return coordinator.deleteSkill(msg.skillId);

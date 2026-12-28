@@ -17,6 +17,7 @@ import {
 
 const SESSIONS_INDEX_KEY = 'webgent_sessions_index_v1';
 const sessionKey = (id: string) => `webgent_session_${id}`;
+const llmUsageKey = (id: string) => `webgent_session_llm_${id}`;
 const artifactKey = (id: string) => `webgent_artifact_${id}`;
 const MAX_STORED_PAGE_CONTEXTS = 25;
 
@@ -61,6 +62,7 @@ export class SessionStore {
   private index: SessionsIndex | null = null;
   private activeSession: AgentSessionRecord | null = null;
   private sessionCache = new Map<string, AgentSessionRecord>();
+  private llmUsageCache = new Map<string, LlmApiExchangeRecord[]>();
   private initPromise: Promise<AgentSessionRecord> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
 
@@ -159,6 +161,10 @@ export class SessionStore {
           )
         : [];
 
+      if (Array.isArray(rawTyped.llmApiUsage) && rawTyped.llmApiUsage.length > 0) {
+        this.llmUsageCache.set(raw.sessionId, rawTyped.llmApiUsage);
+      }
+
       const record: AgentSessionRecord = {
         schemaVersion: SCHEMA_VERSION,
         sessionId: raw.sessionId,
@@ -172,7 +178,6 @@ export class SessionStore {
         planTree: Array.isArray(raw.planTree) ? raw.planTree : [],
         pageContexts: validContexts,
         traceLog: validTraces,
-        ...(Array.isArray(rawTyped.llmApiUsage) ? { llmApiUsage: rawTyped.llmApiUsage } : {}),
         actionsLedger: Array.isArray(rawTyped.actionsLedger)
           ? rawTyped.actionsLedger.slice(-30)
           : []
@@ -248,9 +253,9 @@ export class SessionStore {
       planTree: [],
       pageContexts: [],
       traceLog: [],
-      llmApiUsage: [],
       actionsLedger: []
     };
+    this.llmUsageCache.set(sessionId, []);
 
     this.activeSession = session;
     this.sessionCache.set(sessionId, session);
@@ -308,8 +313,9 @@ export class SessionStore {
         ? this.activeSession
         : this.sessionCache.get(sessionId) ?? (await this.loadSessionRecord(sessionId));
     this.sessionCache.delete(sessionId);
+    this.llmUsageCache.delete(sessionId);
 
-    const keysToRemove = [sessionKey(sessionId)];
+    const keysToRemove = [sessionKey(sessionId), llmUsageKey(sessionId)];
     const legacyArtifacts = (target as { artifactIds?: unknown } | null)?.artifactIds;
     if (Array.isArray(legacyArtifacts)) {
       for (const artId of legacyArtifacts) {
@@ -461,14 +467,38 @@ export class SessionStore {
     await this.persistSession(session);
   }
 
+  private async loadLlmUsageList(sessionId: string): Promise<LlmApiExchangeRecord[]> {
+    const cached = this.llmUsageCache.get(sessionId);
+    if (cached) return cached;
+    try {
+      const key = llmUsageKey(sessionId);
+      const res = await browser.storage.local.get(key);
+      const raw = res[key];
+      if (Array.isArray(raw)) {
+        const list = raw as LlmApiExchangeRecord[];
+        this.llmUsageCache.set(sessionId, list);
+        return list;
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    const empty: LlmApiExchangeRecord[] = [];
+    this.llmUsageCache.set(sessionId, empty);
+    return empty;
+  }
+
   async appendLlmUsage(
     exchange: LlmApiExchangeRecord,
     sessionId?: string
   ): Promise<void> {
     const session = await this.resolveTargetSession(sessionId);
-    if (!session.llmApiUsage) session.llmApiUsage = [];
-    session.llmApiUsage.push(exchange);
-    await this.persistSession(session);
+    const list = await this.loadLlmUsageList(session.sessionId);
+    list.push(exchange);
+    this.llmUsageCache.set(session.sessionId, list);
+    const snap = structuredClone(list);
+    await this.enqueueWrite(async () => {
+      await browser.storage.local.set({ [llmUsageKey(session.sessionId)]: snap });
+    });
   }
 
   async appendTrace(
@@ -513,7 +543,6 @@ export class SessionStore {
     if (input.latencyMs !== undefined) event.latencyMs = input.latencyMs;
     if (input.inWordCount !== undefined) event.inWordCount = input.inWordCount;
     if (input.outWordCount !== undefined) event.outWordCount = input.outWordCount;
-    if (input.llmExchange !== undefined) event.llmExchange = input.llmExchange;
     if (input.pageScan !== undefined) event.pageScan = input.pageScan;
     if (input.llm !== undefined) event.llm = input.llm;
     if (input.text !== undefined) event.text = input.text;
@@ -526,11 +555,10 @@ export class SessionStore {
     }
 
     session.traceLog.push(event);
-    if (input.llmExchange) {
-      if (!session.llmApiUsage) session.llmApiUsage = [];
-      session.llmApiUsage.push(input.llmExchange);
-    }
     await this.persistSession(session);
+    if (input.llmExchange) {
+      await this.appendLlmUsage(input.llmExchange, session.sessionId);
+    }
     return event;
   }
 
@@ -563,9 +591,13 @@ export class SessionStore {
     session.planTree = [];
     session.pageContexts = [];
     session.traceLog = [];
-    session.llmApiUsage = [];
+    delete session.llmApiUsage;
+    this.llmUsageCache.set(session.sessionId, []);
     session.actionsLedger = [];
     await this.persistSession(session);
+    await this.enqueueWrite(async () => {
+      await browser.storage.local.set({ [llmUsageKey(session.sessionId)]: [] });
+    });
   }
 
   async recordActionLedger(
@@ -614,7 +646,11 @@ export class SessionStore {
             ? structuredClone(this.sessionCache.get(id)!)
             : await this.loadSessionRecord(id);
       if (!record) continue;
-      bundles.push(record);
+      const usage = await this.loadLlmUsageList(id);
+      bundles.push({
+        ...record,
+        llmApiUsage: structuredClone(usage)
+      });
     }
 
     return {

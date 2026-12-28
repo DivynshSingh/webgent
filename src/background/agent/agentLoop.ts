@@ -76,6 +76,7 @@ export class AgentCoordinator {
   private scratchManagedTabIds = new Set<number>();
   private keptManagedTabIds = new Set<number>();
   private allOpenedTabIdsInRun = new Set<number>();
+  private taskBudgetOverrideBySession = new Map<string, number>();
 
   constructor(
     private readonly store: StateGraphStore,
@@ -85,6 +86,10 @@ export class AgentCoordinator {
     private readonly skillStore: SkillStore = new SkillStore(),
     private readonly toolSuggestionStore: ToolSuggestionStore = new ToolSuggestionStore()
   ) {}
+
+  isRunning(): boolean {
+    return this.runState.running;
+  }
 
   async createNewSession(title?: string): Promise<UiSnapshot> {
     const created = await this.sessionStore.createNewSession(title);
@@ -144,6 +149,32 @@ export class AgentCoordinator {
     );
     const snap = await this.getUiSnapshot();
     await this.broadcastUiSnapshot(snap);
+    return snap;
+  }
+
+  async respondToBudgetTip(
+    messageId: string,
+    nextBudget: number,
+    action: 'accept' | 'dismiss',
+    senderTab?: { id?: number; windowId?: number; url?: string }
+  ): Promise<UiSnapshot> {
+    const active = await this.sessionStore.ensureLoaded();
+    await this.sessionStore.updateMessageTipStatus(
+      messageId,
+      action === 'accept' ? 'accepted' : 'dismissed',
+      active.sessionId
+    );
+    if (action === 'accept') {
+      const normalized = Math.max(2, Math.round(nextBudget));
+      this.taskBudgetOverrideBySession.set(active.sessionId, normalized);
+      return this.runTask(
+        'Continue and accomplish the remaining steps of the current task using the open tabs.',
+        senderTab
+      );
+    }
+    this.taskBudgetOverrideBySession.delete(active.sessionId);
+    const snap = await this.getUiSnapshot(senderTab?.url, senderTab?.id);
+    await this.broadcastUiSnapshot(snap, senderTab?.id);
     return snap;
   }
 
@@ -331,20 +362,9 @@ export class AgentCoordinator {
       this.activeAbort.abort();
       this.activeAbort = null;
     }
-    const stoppedSessionId = this.activeRunSessionId ?? undefined;
-    const { closedIds } = await this.purgeAllAgentOpenedTabs();
-    if (closedIds.length > 0 && stoppedSessionId) {
-      await this.appendMessage(
-        {
-          role: 'status',
-          text: `All agent-opened tabs purged (${closedIds.length} closed: ${closedIds
-            .map((id) => `#${id}`)
-            .join(', ')}); your own tabs remain untouched.`
-        },
-        stoppedSessionId
-      );
-    }
 
+    // Do NOT close agent-opened tabs on user stop/interruption; tabs are purged
+    // only once a task is accomplished.
     const settings = await getSettings();
     this.activeRunSessionId = null;
     this.runState = {
@@ -367,6 +387,9 @@ export class AgentCoordinator {
 
     const currentSession = await this.sessionStore.ensureLoaded();
     const runSessionId = currentSession.sessionId;
+    const settings = await getSettings();
+    const effectiveMaxSteps =
+      this.taskBudgetOverrideBySession.get(runSessionId) ?? settings.maxSteps;
 
     if (this.runState.running) {
       const busyMsg =
@@ -380,7 +403,6 @@ export class AgentCoordinator {
     await this.sessionStore.updateSessionTitleIfDefault(trimmed, false, runSessionId);
     await this.appendMessage({ role: 'user', text: trimmed }, runSessionId);
 
-    const settings = await getSettings();
     const publicSummary = toPublicSettingsSummary(settings);
     if (!publicSummary.configured) {
       await this.appendMessage(
@@ -442,7 +464,7 @@ export class AgentCoordinator {
       phase: 'Run',
       detail: 'Reading page',
       step: 0,
-      maxSteps: settings.maxSteps,
+      maxSteps: effectiveMaxSteps,
       activeManagedTabs: 0,
       liveSteps: [],
       startedAt: runStartedMs,
@@ -456,6 +478,7 @@ export class AgentCoordinator {
       runId,
       runSessionId,
       runStartedMs,
+      effectiveMaxSteps,
       prompt: trimmed,
       activeTabId,
       activeWindowId,
@@ -471,6 +494,7 @@ export class AgentCoordinator {
     runId: string;
     runSessionId: string;
     runStartedMs: number;
+    effectiveMaxSteps: number;
     prompt: string;
     activeTabId: number;
     activeWindowId: number;
@@ -481,6 +505,7 @@ export class AgentCoordinator {
     const {
       runSessionId,
       runStartedMs,
+      effectiveMaxSteps,
       prompt,
       activeTabId,
       activeWindowId,
@@ -500,6 +525,10 @@ export class AgentCoordinator {
     let unfinishedNudges = 0;
     let proposedTip: AgentTip | undefined;
     let currentDepth = 1;
+    let finalAssistantText = '';
+    let budgetExhausted = false;
+    let incompleteStop = false;
+    let hadError = false;
 
     const pushLiveStep = async (
       entry: Omit<ExecutedStep, 'index'>
@@ -613,24 +642,24 @@ export class AgentCoordinator {
 
       // Tracks last tool message index per tabId so repeated scan_page calls supersede older scans
       const latestScanMsgByTab = new Map<number, number>();
-      let finalAssistantText = '';
       let consecutiveErrors = 0;
+      let emptyResponseNudges = 0;
 
-      for (let step = 1; step <= settings.maxSteps; step += 1) {
+      for (let step = 1; step <= effectiveMaxSteps; step += 1) {
         if (abortController.signal.aborted) {
           throw new DOMException('Aborted', 'AbortError');
         }
 
-        this.runState.step = step;
-        await updateProgress('Think', `Step ${step}`);
+          this.runState.step = step;
+          await updateProgress('Think', `Step ${step}`);
 
-        const remainingSteps = settings.maxSteps - step;
-        if (remainingSteps === 1 && step > 1) {
-          conversation.push({
-            role: 'user',
-            text: '[BUDGET NOTICE] 1 step remaining after this. Prioritize synthesizing existing findings into a clear final answer rather than opening new broad searches.'
-          });
-        }
+          const remainingSteps = effectiveMaxSteps - step;
+          if (remainingSteps === 1 && step > 1) {
+            conversation.push({
+              role: 'user',
+              text: '[BUDGET NOTICE] 1 step remaining after this. Prioritize synthesizing existing findings into a clear final answer rather than opening new broad searches.'
+            });
+          }
 
         const inferStartedMs = Date.now();
         let llmRes;
@@ -715,7 +744,7 @@ export class AgentCoordinator {
           const remaining = blockedOnUser ? [] : listUnfinishedPlanSteps(planTree);
           if (
             remaining.length > 0 &&
-            step < settings.maxSteps &&
+            step < effectiveMaxSteps &&
             unfinishedNudges < MAX_UNFINISHED_PLAN_NUDGES
           ) {
             unfinishedNudges += 1;
@@ -726,6 +755,35 @@ export class AgentCoordinator {
                 .join(', ')}). Continue executing the next step using tools, call complete_step with its conclusion, or call ask_user if user input is required.`
             });
             continue;
+          }
+
+          const trimmedText = llmRes.text.trim();
+          if (!trimmedText) {
+            if (step < effectiveMaxSteps && emptyResponseNudges < 1) {
+              emptyResponseNudges += 1;
+              conversation.push({
+                role: 'user',
+                text: 'You returned an empty response without tool calls or an answer. Continue with tool calls if more work is needed, or provide the complete requested output now.'
+              });
+              continue;
+            }
+            incompleteStop = true;
+            const keptTabs = Array.from(
+              new Set([...this.keptManagedTabIds, ...this.scratchManagedTabIds])
+            );
+            finalAssistantText = formatIncompleteTaskSummary(
+              'Stopped early without returning a final answer (empty model response).',
+              planTree,
+              executedSteps,
+              keptTabs
+            );
+            break;
+          }
+
+          if (step === effectiveMaxSteps && remaining.length > 0) {
+            budgetExhausted = true;
+            finalAssistantText = trimmedText;
+            break;
           }
 
           if (executedSteps.length === 0) {
@@ -739,7 +797,7 @@ export class AgentCoordinator {
               durationMs: llmSpan.durationMs
             });
           }
-          finalAssistantText = llmRes.text || 'Completed.';
+          finalAssistantText = trimmedText;
           break;
         }
 
@@ -1167,23 +1225,57 @@ export class AgentCoordinator {
           });
         }
 
-        if (step === settings.maxSteps && !finalAssistantText) {
-          finalAssistantText =
-            llmRes.text.trim() ||
-            (consecutiveErrors >= 2
-              ? 'STUCK - repeated tool or format errors'
-              : 'Reached the configured step budget. Send "continue" to finish remaining work.');
+        if (step === effectiveMaxSteps && !finalAssistantText) {
+          budgetExhausted = true;
         }
       }
 
-      if (!blockedOnUser && planTree.length > 0 && finalAssistantText && unfinishedNudges === 0) {
+      const openManagedNow = Array.from(
+        new Set([
+          ...this.keptManagedTabIds,
+          ...this.scratchManagedTabIds,
+          ...(await this.store.getAgentTabGroup().catch(() => ({ managedTabIds: [] })))
+            .managedTabIds
+        ])
+      );
+
+      if (budgetExhausted) {
+        const nextBudget = Math.max(
+          effectiveMaxSteps + 1,
+          Math.ceil(effectiveMaxSteps * 1.5)
+        );
+        finalAssistantText = formatBudgetExhaustedSummary(
+          effectiveMaxSteps,
+          nextBudget,
+          planTree,
+          executedSteps,
+          openManagedNow,
+          finalAssistantText
+        );
+        proposedTip = {
+          kind: 'increase_budget',
+          currentBudget: effectiveMaxSteps,
+          nextBudget,
+          promptText: `Budget reached (${effectiveMaxSteps} steps) before task completion. Continue this task with ${nextBudget} steps (1.5x)?`,
+          status: 'pending'
+        };
+      }
+
+      if (
+        !blockedOnUser &&
+        !budgetExhausted &&
+        !incompleteStop &&
+        planTree.length > 0 &&
+        finalAssistantText &&
+        unfinishedNudges === 0
+      ) {
         markRemainingPlanCompleted(planTree);
         await this.sessionStore.setPlanTree(planTree, runSessionId);
       } else if (!blockedOnUser && planTree.length > 0 && listUnfinishedPlanSteps(planTree).length === 0) {
         await this.sessionStore.setPlanTree(planTree, runSessionId);
       }
 
-      if (!proposedTip && hasDistinctToolChain(actionToolChain)) {
+      if (!proposedTip && !budgetExhausted && !incompleteStop && hasDistinctToolChain(actionToolChain)) {
         const distinctNames = deduplicateConsecutive(actionToolChain.map((s) => s.tool));
         const learnedOnly = await this.skillStore.getAllLearnedSkills();
         const sig = distinctNames.join('>');
@@ -1215,7 +1307,14 @@ export class AgentCoordinator {
         }
       }
 
-      if (exploredUrls.size > 0 || knowledgeSavedTotal > 0) {
+      const isStuck = /^STUCK\s*-/i.test(finalAssistantText.trim());
+      if (
+        !blockedOnUser &&
+        !budgetExhausted &&
+        !incompleteStop &&
+        !isStuck &&
+        (exploredUrls.size > 0 || knowledgeSavedTotal > 0)
+      ) {
         await this.appendTimedMessage(
           runStartedMs,
           {
@@ -1239,9 +1338,16 @@ export class AgentCoordinator {
 
       this.runState = {
         ...createIdleRunState(settings.maxSteps),
-        detail: blockedOnUser ? 'Waiting' : 'Completed'
+        detail: blockedOnUser
+          ? 'Waiting'
+          : budgetExhausted
+            ? 'Budget'
+            : incompleteStop
+              ? 'Incomplete'
+              : 'Completed'
       };
     } catch (error) {
+      hadError = true;
       const isAbort =
         abortController.signal.aborted ||
         (error instanceof Error && error.name === 'AbortError');
@@ -1287,12 +1393,21 @@ export class AgentCoordinator {
         detail: isAbort ? 'Stopped' : 'Error'
       };
     } finally {
-      const wasAbortedByStop =
-        this.activeAbort === null && abortController.signal.aborted;
       this.activeAbort = null;
       this.activeRunSessionId = null;
 
-      if (!wasAbortedByStop) {
+      const isStuck = /^STUCK\s*-/i.test(finalAssistantText.trim());
+      const taskAccomplished = Boolean(
+        !abortController.signal.aborted &&
+        !hadError &&
+        !blockedOnUser &&
+        !budgetExhausted &&
+        !incompleteStop &&
+        !isStuck
+      );
+
+      if (taskAccomplished) {
+        this.taskBudgetOverrideBySession.delete(runSessionId);
         const { closedIds, openedCount } = await this.purgeAllAgentOpenedTabs();
         if (closedIds.length > 0) {
           await this.appendMessage(
@@ -1322,6 +1437,110 @@ export class AgentCoordinator {
       await this.broadcastUiSnapshot(undefined, activeTabId);
     }
   }
+}
+
+function collectProgressSummary(
+  nodes: PlanNode[],
+  steps: ExecutedStep[]
+): { done: string | null; activeOrNext: string | null } {
+  const leaves: PlanNode[] = [];
+  const collect = (list: PlanNode[]) => {
+    for (const n of list) {
+      if (n.subtasks.length > 0) {
+        collect(n.subtasks);
+      } else {
+        leaves.push(n);
+      }
+    }
+  };
+  collect(nodes);
+
+  if (leaves.length > 0) {
+    const completedTitles = leaves
+      .filter((n) => n.status === 'completed')
+      .map((n) => n.title);
+    const activeNode = leaves.find(
+      (n) => n.status === 'in_progress' || n.status === 'blocked_on_user'
+    );
+    const pendingTitles = leaves
+      .filter((n) => n.status === 'pending')
+      .map((n) => n.title);
+    const done =
+      completedTitles.length > 0 ? completedTitles.join(', ') : null;
+    const activeOrNext = activeNode
+      ? `${activeNode.title}${pendingTitles.length > 0 ? ` (next: ${pendingTitles[0]})` : ''}`
+      : pendingTitles.length > 0
+        ? pendingTitles[0]!
+        : null;
+    return { done, activeOrNext };
+  }
+
+  if (steps.length === 0) {
+    return { done: null, activeOrNext: null };
+  }
+  const latest = steps[steps.length - 1]!;
+  const completedCount = steps.filter((s) => s.status === 'completed').length;
+  return {
+    done:
+      completedCount > 0
+        ? `${completedCount} action(s) completed (details in Steps above)`
+        : null,
+    activeOrNext: latest.detail ? `${latest.title} — ${latest.detail}` : latest.title
+  };
+}
+
+function formatBudgetExhaustedSummary(
+  usedBudget: number,
+  nextBudget: number,
+  planTree: PlanNode[],
+  steps: ExecutedStep[],
+  keptTabIds: number[],
+  partialText?: string
+): string {
+  const parts: string[] = [
+    `**Budget ran out (${usedBudget}/${usedBudget} steps)** — task not yet accomplished.`
+  ];
+  const progress = collectProgressSummary(planTree, steps);
+  if (progress.done) {
+    parts.push(`**Done so far:** ${progress.done}`);
+  }
+  if (progress.activeOrNext) {
+    parts.push(`**Working on:** ${progress.activeOrNext}`);
+  }
+  if (partialText?.trim()) {
+    parts.push(`**Latest note:** ${partialText.trim()}`);
+  }
+  if (keptTabIds.length > 0) {
+    parts.push(
+      `**Kept tabs open:** ${keptTabIds.map((id) => `#${id}`).join(', ')}`
+    );
+  }
+  parts.push(
+    `Click **Continue (${nextBudget} steps · 1.5x)** below to resume.`
+  );
+  return parts.join('\n\n');
+}
+
+function formatIncompleteTaskSummary(
+  reason: string,
+  planTree: PlanNode[],
+  steps: ExecutedStep[],
+  keptTabIds: number[]
+): string {
+  const parts: string[] = [`**Task incomplete** — ${reason}`];
+  const progress = collectProgressSummary(planTree, steps);
+  if (progress.done) {
+    parts.push(`**Done so far:** ${progress.done}`);
+  }
+  if (progress.activeOrNext) {
+    parts.push(`**Working on:** ${progress.activeOrNext}`);
+  }
+  if (keptTabIds.length > 0) {
+    parts.push(
+      `**Kept tabs open:** ${keptTabIds.map((id) => `#${id}`).join(', ')}`
+    );
+  }
+  return parts.join('\n\n');
 }
 
 function formatPlanSummaryShort(nodes: PlanNode[]): string {

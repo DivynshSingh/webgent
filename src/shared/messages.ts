@@ -27,6 +27,12 @@ export type ContentToBgMessage =
   | { type: 'DELETE_SESSION'; sessionId: string }
   | { type: 'EXPORT_SESSION'; sessionId?: string }
   | { type: 'RESPOND_SKILL_TIP'; messageId: string; skillId: string; action: 'accept' | 'dismiss' }
+  | {
+      type: 'RESPOND_BUDGET_TIP';
+      messageId: string;
+      nextBudget: number;
+      action: 'accept' | 'dismiss';
+    }
   | { type: 'DELETE_SKILL'; skillId: string }
   | { type: 'TOGGLE_SHOW_STEPS'; showSteps: boolean }
   | { type: 'GET_TAB_SHARING' }

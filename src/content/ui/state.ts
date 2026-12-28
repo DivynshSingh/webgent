@@ -243,16 +243,22 @@ export const chatMessagesSelector = selector<ChatMessage[]>({
 });
 
 export const liveStepsSelector = selector<{
+  running: boolean;
   visible: boolean;
+  phase: string;
+  detail: string;
   steps: ExecutedStep[];
 }>({
   key: 'webgent/liveSteps',
   get: ({ get }) => {
     const snap = get(snapshotAtom);
     const steps = snap?.runState.liveSteps ?? [];
-    const showSteps = snap?.settings.showSteps ?? true;
+    const running = Boolean(snap?.runState.running);
     return {
-      visible: Boolean(snap?.runState.running && showSteps && steps.length > 0),
+      running,
+      visible: running && steps.length > 0,
+      phase: snap?.runState.phase ?? 'Run',
+      detail: snap?.runState.detail ?? '',
       steps
     };
   }
@@ -348,9 +354,12 @@ export function countPlanProgress(nodes: PlanNode[]): {
 export const isWaitingForReplySelector = selector<boolean>({
   key: 'webgent/isWaitingForReply',
   get: ({ get }) => {
-    const running = get(isRunningSelector);
+    const snap = get(snapshotAtom);
     const hasPendingSend = get(optimisticMessagesAtom).length > 0;
-    return running || hasPendingSend;
+    const running = Boolean(snap?.runState.running);
+    const liveStepsCount = snap?.runState.liveSteps?.length ?? 0;
+    // Show the 3 green loading dots ONLY while waiting before the first step begins
+    return (running && liveStepsCount === 0) || hasPendingSend;
   }
 });
 

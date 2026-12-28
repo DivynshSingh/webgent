@@ -47,6 +47,17 @@ export const agentApi = {
       skillId,
       action
     }),
+  respondBudgetTip: (
+    messageId: string,
+    nextBudget: number,
+    action: 'accept' | 'dismiss'
+  ) =>
+    sendAgentMessage<UiSnapshot>({
+      type: 'RESPOND_BUDGET_TIP',
+      messageId,
+      nextBudget,
+      action
+    }),
   deleteSkill: (skillId: string) =>
     sendAgentMessage<UiSnapshot>({ type: 'DELETE_SKILL', skillId }),
   setShowSteps: (showSteps: boolean) =>

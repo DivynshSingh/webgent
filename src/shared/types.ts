@@ -287,15 +287,23 @@ export interface ExecutedStep {
   durationMs?: number;
 }
 
-export interface AgentTip {
-  kind: 'promote_skill';
-  skillId: string;
-  name: string;
-  description: string;
-  toolSequence: ToolStrategyStep[];
-  promptText: string;
-  status: 'pending' | 'accepted' | 'dismissed';
-}
+export type AgentTip =
+  | {
+      kind: 'promote_skill';
+      skillId: string;
+      name: string;
+      description: string;
+      toolSequence: ToolStrategyStep[];
+      promptText: string;
+      status: 'pending' | 'accepted' | 'dismissed';
+    }
+  | {
+      kind: 'increase_budget';
+      currentBudget: number;
+      nextBudget: number;
+      promptText: string;
+      status: 'pending' | 'accepted' | 'dismissed';
+    };
 
 export interface ChatMessage {
   id: string;
