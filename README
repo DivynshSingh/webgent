@@ -1,15 +1,15 @@
 Webgent
 =======
 
-An agent built as a browser extension
+Privacy focused agent built as a browser extension
 - Automate web tasks, navigate pages, extract information, and fill forms
-for personal data it uses an on-browser local data vault for zero-PII sharing with cloud LLM provider
 
 
 features
 --------
 
-- Human-Agent Co-browsing: browse-edit-test webpages, customize page theme to suite your reading style, extract data on long lengthy pages.
+- Human-Agent Co-browsing: browse-edit-test webpages, customize page theme to suite your reading style,
+  extract data on long lengthy pages.
 - Form filling and file uploads: uses a private data vault; 0-pii sharing with llm provider.
 - Private Data Vault: stores personal data locally only. support all major mime types
 - Session history: tracks steps-tool calls-saved page knowledge across runs for later improvements and references
