@@ -3,3 +3,4 @@ dist/
 dist-firefox/
 *.tsbuildinfo
 .DS_Store
+webgent_notes.txt
