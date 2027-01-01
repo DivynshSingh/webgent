@@ -1,0 +1,121 @@
+Webgent
+=======
+
+Webgent is a browser extension agent that works alongside you in your browser
+to automate web tasks, navigate pages, extract information, and fill forms
+using your own LLM API key.
+
+It runs inside Chrome (Manifest V3) and Firefox without an external backend
+server. The agent reads pages through a compressed Accessibility Tree rather
+than screenshots, and keeps personal data isolated in a local Data Vault so
+the LLM can fill forms and upload files without ever seeing your secrets.
+
+Features
+--------
+
+- Accessibility Tree navigation: reads interactive controls, links, forms,
+  and page structure while excluding pixel surfaces such as `<canvas>`.
+- Side-by-side task automation: shares only the tabs you explicitly allow,
+  or opens and manages new tabs in a dedicated Webgent tab group.
+- Form filling and file uploads: edits inputs, selects options, clicks
+  buttons, and attaches files (such as PDFs) to upload fields.
+- Private Data Vault: stores personal text fields and files locally. The
+  agent searches entries by description and tags, then fills or uploads by
+  UUID without reading the underlying values.
+- Multi-provider LLM support: configurable for NVIDIA NIM, SubQ Savant, or
+  compatible chat-completions endpoints.
+- Session history: tracks steps, tool calls, and saved page knowledge
+  across runs.
+
+Setup
+-----
+
+Prerequisites:
+
+- Node.js 18 or newer
+- npm
+
+Install dependencies and build the extension:
+
+    npm install
+    npm run build
+
+This builds the Chrome extension into `dist/`.
+
+To build for Firefox instead:
+
+    npm run build:firefox
+
+This outputs the Firefox build to `dist-firefox/`.
+
+Loading in Chrome / Chromium:
+
+1. Open `chrome://extensions`.
+2. Enable "Developer mode" in the top right.
+3. Click "Load unpacked" and select the `dist/` directory.
+
+Loading in Firefox:
+
+1. Open `about:debugging#/runtime/this-firefox`.
+2. Click "Load Temporary Add-on...".
+3. Select `manifest.json` inside `dist-firefox/`.
+
+Configuration
+-------------
+
+Open the extension's Options page (from the extension menu or popup) to
+configure your LLM provider:
+
+1. Select a provider (for example, NVIDIA NIM or SubQ Savant).
+2. Enter the API invoke URL, model name, and your API key.
+3. Adjust optional limits such as max steps and max crawl pages.
+4. Save settings.
+
+Tab Sharing
+-----------
+
+By default, Webgent does not read your open tabs.
+
+- Share a tab from the extension popup or Options when you want the agent
+  to inspect or act on a page you already have open.
+- Unshared tabs remain invisible to the agent.
+- When exploring links, the agent can open new tabs inside its own managed
+  tab group without touching your unrelated tabs.
+
+Using the Data Vault
+--------------------
+
+The Data Vault lets the agent fill personal details and upload documents
+without exposing those values to the LLM or storing them in chat logs.
+
+Adding entries:
+
+1. Open the Options page and switch to the "Vault" tab.
+2. Add a text entry with a label (e.g., "Full Name"), a natural description
+   (e.g., "User's legal name for job applications"), optional tags, and the
+   secret value.
+3. Add a file entry (such as a resume PDF) by uploading the file directly
+   into extension storage, or by providing a local file path.
+
+Note on local file paths:
+
+Browsers block extensions from reading `file://` URLs by default. Uploading
+the file directly in the Vault tab works everywhere without extra browser
+permissions. If you prefer referencing a local path instead, enable "Allow
+access to file URLs" on the extension's details page in `chrome://extensions`.
+
+Using Vault entries in tasks:
+
+Ask the agent to fill a form or upload a document as usual (for example,
+"Fill out this application using my personal details and upload my resume").
+The agent searches Vault metadata, matches fields by UUID, and writes the
+values directly into the page. Re-scanning the page masks vault-filled
+fields so the LLM cannot read them back.
+
+Running Tests
+-------------
+
+To typecheck and run the test suite:
+
+    npm run typecheck
+    npm test
