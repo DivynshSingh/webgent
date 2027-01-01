@@ -11,7 +11,8 @@ import type {
   ParserCapabilityDescriptor,
   ToolFamilyDescriptor,
   ToolStrategy,
-  ToolSuggestion
+  ToolSuggestion,
+  VaultEntryMeta
 } from '../shared/types.js';
 
 const DEFAULT_PROVIDER = getProviderDescriptor(DEFAULT_PROVIDER_ID);
@@ -76,9 +77,47 @@ export const graphSummaryAtom = atom<BrowserStateGraph | null>({
   default: null
 });
 
-export const optionsTabAtom = atom<'deck' | 'capabilities'>({
+export const optionsTabAtom = atom<'deck' | 'capabilities' | 'vault'>({
   key: 'webgent-options/activeTab',
   default: 'deck'
+});
+
+export const vaultEntriesAtom = atom<VaultEntryMeta[]>({
+  key: 'webgent-options/vaultEntries',
+  default: []
+});
+
+export const vaultFileSchemeAllowedAtom = atom<boolean | undefined>({
+  key: 'webgent-options/vaultFileSchemeAllowed',
+  default: undefined
+});
+
+export const vaultSearchAtom = atom<string>({
+  key: 'webgent-options/vaultSearch',
+  default: ''
+});
+
+export const filteredVaultEntriesSelector = selector<{
+  entries: VaultEntryMeta[];
+  totalCount: number;
+}>({
+  key: 'webgent-options/filteredVaultEntries',
+  get: ({ get }) => {
+    const all = get(vaultEntriesAtom);
+    const q = get(vaultSearchAtom).trim().toLowerCase();
+    if (!q) return { entries: all, totalCount: all.length };
+    return {
+      entries: all.filter(
+        (e) =>
+          e.label.toLowerCase().includes(q) ||
+          e.desc.toLowerCase().includes(q) ||
+          e.tags.some((t) => t.toLowerCase().includes(q)) ||
+          (e.fileName ?? '').toLowerCase().includes(q) ||
+          e.uuid.toLowerCase().includes(q)
+      ),
+      totalCount: all.length
+    };
+  }
 });
 
 export const capabilitiesStateAtom = atom<{

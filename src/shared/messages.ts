@@ -60,6 +60,21 @@ export type BgToContentMessage =
   | { type: 'CLICK_ELEMENT'; nodeId: number }
   | { type: 'EDIT_ELEMENT'; nodeId: number; value: string; submit?: boolean }
   | {
+      type: 'FILL_FROM_VAULT';
+      nodeId: number;
+      value: string;
+      uuid: string;
+      submit?: boolean;
+    }
+  | {
+      type: 'UPLOAD_FROM_VAULT';
+      nodeId: number;
+      fileName: string;
+      mimeType: string;
+      bytesBase64: string;
+      uuid: string;
+    }
+  | {
       type: 'APPLY_PAGE_STYLE';
       css: string;
       styleId?: string;
@@ -85,7 +100,31 @@ export type OptionsToBgMessage =
       type: 'RESPOND_TOOL_SUGGESTION';
       suggestionId: string;
       action: 'approve' | 'dismiss' | 'delete';
-    };
+    }
+  | { type: 'GET_VAULT_ENTRIES' }
+  | {
+      type: 'SAVE_VAULT_TEXT_ENTRY';
+      uuid?: string;
+      label: string;
+      desc: string;
+      tags: string[];
+      value: string;
+    }
+  | {
+      type: 'SAVE_VAULT_FILE_ENTRY';
+      uuid?: string;
+      label: string;
+      desc: string;
+      tags: string[];
+      fileName?: string;
+      mimeType?: string;
+      fileSize?: number;
+      bytesBase64?: string;
+      localPath?: string;
+    }
+  | { type: 'REVEAL_VAULT_ENTRY'; uuid: string }
+  | { type: 'DELETE_VAULT_ENTRY'; uuid: string }
+  | { type: 'CLEAR_VAULT' };
 
 export type AnyRuntimeMessage =
   | ContentToBgMessage
@@ -143,6 +182,12 @@ export interface CapabilitiesResponse {
   parsers: ParserCapabilityDescriptor[];
   skills: ToolStrategy[];
   suggestions: ToolSuggestion[];
+}
+
+export interface VaultEntriesResponse {
+  ok: boolean;
+  entries: import('./types.js').VaultEntryMeta[];
+  fileSchemeAllowed?: boolean;
 }
 
 export type GenericActionResponse = ActionResult;

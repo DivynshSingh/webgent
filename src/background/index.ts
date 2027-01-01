@@ -26,11 +26,13 @@ import {
   saveSettings
 } from './storage/settingsStore.js';
 import { TabManager } from './tabs/tabManager.js';
+import { DataVaultStore } from './vault/dataVaultStore.js';
 
 const store = new StateGraphStore();
 const sessionStore = new SessionStore();
 const skillStore = new SkillStore();
 const toolSuggestionStore = new ToolSuggestionStore();
+const dataVaultStore = new DataVaultStore();
 const tabManager = new TabManager(store, sessionStore);
 const llmClient = new RoutedLLMClient();
 const coordinator = new AgentCoordinator(
@@ -39,7 +41,8 @@ const coordinator = new AgentCoordinator(
   llmClient,
   sessionStore,
   skillStore,
-  toolSuggestionStore
+  toolSuggestionStore,
+  dataVaultStore
 );
 
 // Hydrate initial state graph and active session allowlist whenever service worker boots
@@ -453,6 +456,79 @@ browser.runtime.onMessage.addListener((rawMsg: unknown, sender: Runtime.MessageS
       return toolSuggestionStore
         .respond(msg.suggestionId, msg.action)
         .then((suggestions) => ({ ok: true, suggestions }));
+
+    case 'GET_VAULT_ENTRIES':
+      if (!isPrivilegedExtensionSender(sender)) {
+        return Promise.reject(new Error('Unauthorized'));
+      }
+      return (async () => {
+        const entries = await dataVaultStore.listMeta();
+        const fileSchemeAllowed = await (
+          browser as unknown as {
+            extension?: { isAllowedFileSchemeAccess?: () => Promise<boolean> };
+          }
+        ).extension
+          ?.isAllowedFileSchemeAccess?.()
+          .catch(() => undefined);
+        return {
+          ok: true,
+          entries,
+          ...(typeof fileSchemeAllowed === 'boolean' ? { fileSchemeAllowed } : {})
+        };
+      })();
+
+    case 'SAVE_VAULT_TEXT_ENTRY':
+      if (!isPrivilegedExtensionSender(sender)) {
+        return Promise.reject(new Error('Unauthorized'));
+      }
+      return dataVaultStore
+        .saveTextEntry({
+          ...(msg.uuid ? { uuid: msg.uuid } : {}),
+          label: msg.label,
+          desc: msg.desc,
+          tags: msg.tags,
+          value: msg.value
+        })
+        .then((entry) => ({ ok: true, entry }));
+
+    case 'SAVE_VAULT_FILE_ENTRY':
+      if (!isPrivilegedExtensionSender(sender)) {
+        return Promise.reject(new Error('Unauthorized'));
+      }
+      return dataVaultStore
+        .saveFileEntry({
+          ...(msg.uuid ? { uuid: msg.uuid } : {}),
+          label: msg.label,
+          desc: msg.desc,
+          tags: msg.tags,
+          ...(msg.fileName ? { fileName: msg.fileName } : {}),
+          ...(msg.mimeType ? { mimeType: msg.mimeType } : {}),
+          ...(typeof msg.fileSize === 'number' ? { fileSize: msg.fileSize } : {}),
+          ...(msg.bytesBase64 ? { bytesBase64: msg.bytesBase64 } : {}),
+          ...(msg.localPath ? { localPath: msg.localPath } : {})
+        })
+        .then((entry) => ({ ok: true, entry }));
+
+    case 'REVEAL_VAULT_ENTRY':
+      if (!isPrivilegedExtensionSender(sender)) {
+        return Promise.reject(new Error('Unauthorized'));
+      }
+      return dataVaultStore.revealForOptions(msg.uuid).then((revealed) => ({
+        ok: Boolean(revealed),
+        revealed
+      }));
+
+    case 'DELETE_VAULT_ENTRY':
+      if (!isPrivilegedExtensionSender(sender)) {
+        return Promise.reject(new Error('Unauthorized'));
+      }
+      return dataVaultStore.deleteEntry(msg.uuid).then((deleted) => ({ ok: deleted }));
+
+    case 'CLEAR_VAULT':
+      if (!isPrivilegedExtensionSender(sender)) {
+        return Promise.reject(new Error('Unauthorized'));
+      }
+      return dataVaultStore.clear().then(() => ({ ok: true }));
 
     default:
       return undefined;

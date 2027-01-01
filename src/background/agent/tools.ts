@@ -9,6 +9,7 @@ import type { StateGraphStore } from '../graph/stateGraphStore.js';
 import type { SessionStore } from '../sessions/sessionStore.js';
 import type { ToolSuggestionStore } from '../skills/toolSuggestionStore.js';
 import type { TabManager } from '../tabs/tabManager.js';
+import type { DataVaultStore } from '../vault/dataVaultStore.js';
 import {
   defaultParserRegistry,
   detectDocumentKindFromUrl,
@@ -28,6 +29,7 @@ export interface ToolExecutionContext {
   tabManager: TabManager;
   sessionStore?: SessionStore;
   toolSuggestionStore?: ToolSuggestionStore;
+  dataVaultStore?: DataVaultStore;
   targetSessionId?: string;
   planNodeId?: string | null;
   signal: AbortSignal;
@@ -725,6 +727,143 @@ export async function executeAgentTool(
       if (typeof args.url === 'string') queryParams.url = args.url;
       const hits = await ctx.store.queryKnowledge(queryParams);
       outcome = { content: JSON.stringify(hits, null, 2) };
+      break;
+    }
+
+    case 'search_vault': {
+      if (!ctx.dataVaultStore) {
+        outcome = { content: 'Data Vault is unavailable.', isError: true };
+        break;
+      }
+      const query = typeof args.query === 'string' ? args.query : undefined;
+      const kind =
+        args.kind === 'text' || args.kind === 'file' ? args.kind : undefined;
+      const entries = await ctx.dataVaultStore.search(query, kind);
+      outcome = {
+        content: JSON.stringify({
+          count: entries.length,
+          entries
+        }, null, 2)
+      };
+      break;
+    }
+
+    case 'fill_from_vault': {
+      if (!ctx.dataVaultStore) {
+        outcome = { content: 'Data Vault is unavailable.', isError: true };
+        break;
+      }
+      const tabId = resolveTabId();
+      const uuid = typeof args.uuid === 'string' ? args.uuid.trim() : '';
+      const nodeId = typeof args.nodeId === 'number' ? args.nodeId : -1;
+      if (!uuid || nodeId < 1) {
+        outcome = {
+          content: 'Both valid vault uuid and nodeId are required for fill_from_vault.',
+          isError: true
+        };
+        break;
+      }
+      try {
+        await ctx.onProgress('Vault Fill', `Filling #${nodeId}`);
+        const resolved = await ctx.dataVaultStore.resolveTextByUuid(uuid);
+        const fillMsg: {
+          type: 'FILL_FROM_VAULT';
+          nodeId: number;
+          value: string;
+          uuid: string;
+          submit?: boolean;
+        } = {
+          type: 'FILL_FROM_VAULT',
+          nodeId,
+          value: resolved.value,
+          uuid: resolved.uuid
+        };
+        if (typeof args.submit === 'boolean') fillMsg.submit = args.submit;
+
+        const res = await ctx.tabManager.runTabAction(tabId, fillMsg);
+        if (res.ok) {
+          await ctx.sessionStore?.recordActionLedger(
+            {
+              tool: 'fill_from_vault',
+              detail: `tab #${tabId} #${nodeId} <- vault [${resolved.uuid}] (${resolved.label})`
+            },
+            ctx.targetSessionId
+          );
+        }
+        outcome = {
+          content: JSON.stringify(
+            {
+              ok: res.ok,
+              message: res.message,
+              ...(res.targetSelector ? { targetSelector: res.targetSelector } : {})
+            },
+            null,
+            2
+          ),
+          isError: !res.ok
+        };
+      } catch (err) {
+        outcome = {
+          content: err instanceof Error ? err.message : String(err),
+          isError: true
+        };
+      }
+      break;
+    }
+
+    case 'upload_from_vault': {
+      if (!ctx.dataVaultStore) {
+        outcome = { content: 'Data Vault is unavailable.', isError: true };
+        break;
+      }
+      const tabId = resolveTabId();
+      const uuid = typeof args.uuid === 'string' ? args.uuid.trim() : '';
+      const nodeId = typeof args.nodeId === 'number' ? args.nodeId : -1;
+      if (!uuid || nodeId < 1) {
+        outcome = {
+          content: 'Both valid vault uuid and nodeId are required for upload_from_vault.',
+          isError: true
+        };
+        break;
+      }
+      try {
+        await ctx.onProgress('Vault Upload', `Uploading to #${nodeId}`);
+        const resolved = await ctx.dataVaultStore.resolveFileByUuid(uuid);
+        const res = await ctx.tabManager.runTabAction(tabId, {
+          type: 'UPLOAD_FROM_VAULT',
+          nodeId,
+          fileName: resolved.fileName,
+          mimeType: resolved.mimeType,
+          bytesBase64: resolved.bytesBase64,
+          uuid: resolved.uuid
+        });
+        if (res.ok) {
+          await ctx.sessionStore?.recordActionLedger(
+            {
+              tool: 'upload_from_vault',
+              detail: `tab #${tabId} #${nodeId} <- file ${resolved.fileName} [${resolved.uuid}]`
+            },
+            ctx.targetSessionId
+          );
+        }
+        outcome = {
+          content: JSON.stringify(
+            {
+              ok: res.ok,
+              message: res.message,
+              ...(res.targetSelector ? { targetSelector: res.targetSelector } : {})
+            },
+            null,
+            2
+          ),
+          isError: !res.ok
+        };
+      } catch (err) {
+        outcome = {
+          content: err instanceof Error ? err.message : String(err),
+          isError: true
+        };
+      }
       break;
     }
 

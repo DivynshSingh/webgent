@@ -5,8 +5,10 @@ import {
   executeApplyPageStyle,
   executeClickElement,
   executeEditElement,
+  executeFillFromVault,
   executeFindInPage,
-  executeScroll
+  executeScroll,
+  executeUploadFileFromVault
 } from './domActions.js';
 import { DomSession } from './domSerializer.js';
 import { WebgentCardUI } from './uiCard.js';
@@ -126,6 +128,32 @@ function initContentAgent(): void {
         if (msg.submit !== undefined) editParams.submit = msg.submit;
         return Promise.resolve(executeEditElement(session, editParams));
       }
+
+      case 'FILL_FROM_VAULT': {
+        const fillParams: {
+          nodeId: number;
+          value: string;
+          uuid: string;
+          submit?: boolean;
+        } = {
+          nodeId: msg.nodeId,
+          value: msg.value,
+          uuid: msg.uuid
+        };
+        if (msg.submit !== undefined) fillParams.submit = msg.submit;
+        return Promise.resolve(executeFillFromVault(session, fillParams));
+      }
+
+      case 'UPLOAD_FROM_VAULT':
+        return Promise.resolve(
+          executeUploadFileFromVault(session, {
+            nodeId: msg.nodeId,
+            fileName: msg.fileName,
+            mimeType: msg.mimeType,
+            bytesBase64: msg.bytesBase64,
+            uuid: msg.uuid
+          })
+        );
 
       case 'APPLY_PAGE_STYLE': {
         const styleParams: { css: string; styleId?: string; targetNodeId?: number } = {

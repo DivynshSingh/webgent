@@ -15,25 +15,31 @@ import {
   LLM_PROVIDERS,
   type LLMProviderId
 } from '../shared/llmProviders.js';
+import { arrayBufferToBase64 } from '../background/vault/dataVaultStore.js';
 import type {
   CapabilitiesResponse,
   ExportSessionsResponse,
   GraphSummaryResponse,
-  SessionsListResponse
+  SessionsListResponse,
+  VaultEntriesResponse
 } from '../shared/messages.js';
-import type { AgentSettings, ReasoningEffort } from '../shared/types.js';
+import type { AgentSettings, ReasoningEffort, VaultEntryKind } from '../shared/types.js';
 import {
   capabilitiesStateAtom,
   editingOptionsSessionIdAtom,
   exportStatusAtom,
   filteredOptionsSessionsSelector,
+  filteredVaultEntriesSelector,
   graphSummaryAtom,
   memorySummarySelector,
   optionsTabAtom,
   saveStatusAtom,
   sessionSearchAtom,
   sessionsStateAtom,
-  settingsFormAtom
+  settingsFormAtom,
+  vaultEntriesAtom,
+  vaultFileSchemeAllowedAtom,
+  vaultSearchAtom
 } from './state.js';
 
 async function triggerExport(sessionId?: string): Promise<ExportResult> {
@@ -717,12 +723,353 @@ function CapabilitiesSection({
   );
 }
 
+function VaultSection({ onReload }: { onReload: () => Promise<void> }) {
+  const { entries, totalCount } = useRecoilValue(filteredVaultEntriesSelector);
+  const fileSchemeAllowed = useRecoilValue(vaultFileSchemeAllowedAtom);
+  const [searchQuery, setSearchQuery] = useRecoilState(vaultSearchAtom);
+
+  const [kind, setKind] = useState<VaultEntryKind>('text');
+  const [label, setLabel] = useState('');
+  const [desc, setDesc] = useState('');
+  const [tags, setTags] = useState('');
+  const [value, setValue] = useState('');
+  const [showInputVal, setShowInputVal] = useState(false);
+  const [localPath, setLocalPath] = useState('');
+  const [selectedFile, setSelectedFile] = useState<{
+    name: string;
+    type: string;
+    size: number;
+    bytesBase64: string;
+  } | null>(null);
+  const [vaultStatus, setVaultStatus] = useState('');
+  const [revealedMap, setRevealedMap] = useState<
+    Record<string, { value?: string; localPath?: string }>
+  >({});
+
+  const handleFilePick = async (file: File | null) => {
+    if (!file) {
+      setSelectedFile(null);
+      return;
+    }
+    const buf = await file.arrayBuffer();
+    setSelectedFile({
+      name: file.name,
+      type: file.type || 'application/pdf',
+      size: file.size,
+      bytesBase64: arrayBufferToBase64(buf)
+    });
+  };
+
+  const handleAddEntry = async (e: FormEvent) => {
+    e.preventDefault();
+    const parsedTags = tags
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+
+    setVaultStatus('Saving...');
+    try {
+      if (kind === 'text') {
+        if (!value.trim()) {
+          setVaultStatus('ERR: Value is required');
+          return;
+        }
+        await browser.runtime.sendMessage({
+          type: 'SAVE_VAULT_TEXT_ENTRY',
+          label: label.trim() || desc.trim(),
+          desc: desc.trim() || label.trim(),
+          tags: parsedTags,
+          value
+        });
+      } else {
+        if (!selectedFile && !localPath.trim()) {
+          setVaultStatus('ERR: Pick a PDF/file or enter a local file path');
+          return;
+        }
+        await browser.runtime.sendMessage({
+          type: 'SAVE_VAULT_FILE_ENTRY',
+          label: label.trim() || selectedFile?.name || 'Resume PDF',
+          desc: desc.trim() || label.trim() || 'User resume document',
+          tags: parsedTags,
+          ...(selectedFile
+            ? {
+                fileName: selectedFile.name,
+                mimeType: selectedFile.type,
+                fileSize: selectedFile.size,
+                bytesBase64: selectedFile.bytesBase64
+              }
+            : {}),
+          ...(localPath.trim() ? { localPath: localPath.trim() } : {})
+        });
+      }
+
+      setLabel('');
+      setDesc('');
+      setTags('');
+      setValue('');
+      setLocalPath('');
+      setSelectedFile(null);
+      setVaultStatus('SAVED');
+      window.setTimeout(() => setVaultStatus(''), 2500);
+      await onReload();
+    } catch (err) {
+      setVaultStatus(`ERR: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const toggleReveal = async (uuid: string) => {
+    if (revealedMap[uuid]) {
+      setRevealedMap((prev) => {
+        const next = { ...prev };
+        delete next[uuid];
+        return next;
+      });
+      return;
+    }
+    const res = (await browser.runtime.sendMessage({
+      type: 'REVEAL_VAULT_ENTRY',
+      uuid
+    })) as { ok?: boolean; revealed?: { value?: string; localPath?: string } } | undefined;
+    if (res?.ok && res.revealed) {
+      const revealed = res.revealed;
+      setRevealedMap((prev) => ({ ...prev, [uuid]: revealed }));
+    }
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+      <section className="card">
+        <div className="head-row">
+          <h2>Data Vault // Private Fill Store</h2>
+          <span className="status">{vaultStatus}</span>
+        </div>
+
+        <p style={{ margin: '0 0 14px', fontSize: '12px', color: '#8b919a' }}>
+          The agent searches entries strictly by description/tags ({'{ desc, uuid }'}) and fills forms by UUID without ever reading your private values or file paths.
+        </p>
+
+        <form onSubmit={(e) => void handleAddEntry(e)}>
+          <div className="grid">
+            <label>
+              Type
+              <select
+                data-vault-field="kind"
+                value={kind}
+                onChange={(e) => setKind(e.target.value as VaultEntryKind)}
+              >
+                <option value="text">Text / Link Field</option>
+                <option value="file">File / PDF Upload</option>
+              </select>
+            </label>
+
+            <label>
+              Label
+              <input
+                type="text"
+                data-vault-field="label"
+                placeholder={kind === 'text' ? 'e.g. Full Name' : 'e.g. Resume PDF'}
+                value={label}
+                onChange={(e) => setLabel(e.target.value)}
+                required
+              />
+            </label>
+
+            <label>
+              Description (Agent Searchable)
+              <input
+                type="text"
+                data-vault-field="desc"
+                placeholder={
+                  kind === 'text'
+                    ? 'e.g. Users legal full name'
+                    : 'e.g. Users PDF resume for job applications'
+                }
+                value={desc}
+                onChange={(e) => setDesc(e.target.value)}
+                required
+              />
+            </label>
+
+            <label>
+              Tags (comma-separated)
+              <input
+                type="text"
+                data-vault-field="tags"
+                placeholder={kind === 'text' ? 'name, personal, identity' : 'resume, pdf, cv'}
+                value={tags}
+                onChange={(e) => setTags(e.target.value)}
+              />
+            </label>
+
+            {kind === 'text' ? (
+              <label>
+                Private Value (Hidden from LLM)
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <input
+                    type={showInputVal ? 'text' : 'password'}
+                    data-vault-field="value"
+                    style={{ flex: 1 }}
+                    placeholder="Enter private value..."
+                    value={value}
+                    onChange={(e) => setValue(e.target.value)}
+                    required
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setShowInputVal((v) => !v)}
+                  >
+                    {showInputVal ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+              </label>
+            ) : (
+              <>
+                <label>
+                  Attach File / PDF (Stored in Extension IndexedDB)
+                  <input
+                    type="file"
+                    data-vault-field="file"
+                    accept=".pdf,.doc,.docx,.txt,application/pdf"
+                    onChange={(e) => void handleFilePick(e.target.files?.[0] ?? null)}
+                  />
+                </label>
+
+                <label>
+                  Or Local File Path (Optional)
+                  <input
+                    type="text"
+                    data-vault-field="localPath"
+                    placeholder="/home/user/Documents/resume.pdf"
+                    value={localPath}
+                    onChange={(e) => setLocalPath(e.target.value)}
+                  />
+                </label>
+              </>
+            )}
+          </div>
+
+          {kind === 'file' && (
+            <div style={{ marginTop: '10px', fontSize: '11px', color: '#8b919a' }}>
+              {selectedFile
+                ? `Selected: ${selectedFile.name} (${Math.max(1, Math.round(selectedFile.size / 1024))} KB)`
+                : fileSchemeAllowed === false
+                  ? 'Note: Local file:// access is off in browser extension settings. Attach the PDF above (stored securely in extension IndexedDB) or enable "Allow access to file URLs".'
+                  : 'Attach a PDF directly (stored in extension IndexedDB) or provide a local file path.'}
+            </div>
+          )}
+
+          <div className="row">
+            <span />
+            <button type="submit" className="btn">
+              Add to Vault
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <section className="card">
+        <div className="head-row">
+          <h2>Stored Vault Entries</h2>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            <input
+              type="search"
+              className="k-search"
+              placeholder="Search vault..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn danger"
+              onClick={() => {
+                void browser.runtime.sendMessage({ type: 'CLEAR_VAULT' }).then(() => onReload());
+              }}
+            >
+              Purge
+            </button>
+          </div>
+        </div>
+
+        <div className="stats-bar">{`ENTRIES ${entries.length} / ${totalCount}`}</div>
+
+        <div className="knowledge-list">
+          {entries.length === 0 ? (
+            <div style={{ color: '#7c828c' }}>
+              {totalCount === 0 ? 'Vault empty.' : 'No matching vault entries.'}
+            </div>
+          ) : (
+            entries.map((entry) => {
+              const revealed = revealedMap[entry.uuid];
+              return (
+                <div key={entry.uuid} className="k-card">
+                  <div className="k-head">
+                    <div>
+                      <div className="k-title">
+                        {entry.label} <span className="cap-pill">{entry.kind}</span>
+                        {entry.hasFileBlob && <span className="cap-pill">indexeddb</span>}
+                        {entry.hasLocalPath && <span className="cap-pill">local-path</span>}
+                      </div>
+                      <div className="k-url">{`uuid: ${entry.uuid}`}</div>
+                    </div>
+
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void toggleReveal(entry.uuid)}
+                      >
+                        {revealed ? 'Hide' : 'Reveal'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn danger"
+                        onClick={() => {
+                          void browser.runtime
+                            .sendMessage({ type: 'DELETE_VAULT_ENTRY', uuid: entry.uuid })
+                            .then(() => onReload());
+                        }}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+
+                  <p className="k-summary">{entry.desc}</p>
+                  {entry.tags.length > 0 && (
+                    <div className="k-url">{`tags: ${entry.tags.join(', ')}`}</div>
+                  )}
+                  {entry.kind === 'file' && entry.fileName && (
+                    <div className="k-url">
+                      {`file: ${entry.fileName}${entry.fileSize ? ` (${Math.max(1, Math.round(entry.fileSize / 1024))} KB)` : ''}`}
+                    </div>
+                  )}
+                  {revealed && (
+                    <div className="k-url" style={{ color: '#84cc9e', marginTop: '6px' }}>
+                      {entry.kind === 'text'
+                        ? `value: ${revealed.value ?? ''}`
+                        : `localPath: ${revealed.localPath ?? '(stored in IndexedDB)'}`}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}
+
 export function OptionsApp() {
   const [activeTab, setActiveTab] = useRecoilState(optionsTabAtom);
   const setSettingsForm = useSetRecoilState(settingsFormAtom);
   const setSessionsState = useSetRecoilState(sessionsStateAtom);
   const setGraphSummary = useSetRecoilState(graphSummaryAtom);
   const setCapabilities = useSetRecoilState(capabilitiesStateAtom);
+  const setVaultEntries = useSetRecoilState(vaultEntriesAtom);
+  const setFileSchemeAllowed = useSetRecoilState(vaultFileSchemeAllowedAtom);
+  const vaultEntries = useRecoilValue(vaultEntriesAtom);
   const capabilities = useRecoilValue(capabilitiesStateAtom);
 
   const loadSettings = useCallback(async () => {
@@ -774,9 +1121,19 @@ export function OptionsApp() {
     }
   }, [setCapabilities]);
 
+  const loadVault = useCallback(async () => {
+    const res = (await browser.runtime.sendMessage({
+      type: 'GET_VAULT_ENTRIES'
+    })) as VaultEntriesResponse | undefined;
+    if (res?.ok && Array.isArray(res.entries)) {
+      setVaultEntries(res.entries);
+      setFileSchemeAllowed(res.fileSchemeAllowed);
+    }
+  }, [setVaultEntries, setFileSchemeAllowed]);
+
   const reloadAllData = useCallback(async () => {
-    await Promise.all([loadGraphSummary(), loadSessions(), loadCapabilities()]);
-  }, [loadGraphSummary, loadSessions, loadCapabilities]);
+    await Promise.all([loadGraphSummary(), loadSessions(), loadCapabilities(), loadVault()]);
+  }, [loadGraphSummary, loadSessions, loadCapabilities, loadVault]);
 
   const { runExport } = useExportRunner();
 
@@ -785,14 +1142,15 @@ export function OptionsApp() {
       loadSettings(),
       loadGraphSummary(),
       loadSessions(),
-      loadCapabilities()
+      loadCapabilities(),
+      loadVault()
     ]);
     const params = new URLSearchParams(window.location.search);
     const exportTarget = params.get('exportSession');
     if (exportTarget) {
       void runExport(exportTarget === 'all' ? undefined : exportTarget);
     }
-  }, [loadSettings, loadGraphSummary, loadSessions, loadCapabilities, runExport]);
+  }, [loadSettings, loadGraphSummary, loadSessions, loadCapabilities, loadVault, runExport]);
 
   return (
     <main className="container">
@@ -803,6 +1161,13 @@ export function OptionsApp() {
           onClick={() => setActiveTab('deck')}
         >
           Deck
+        </button>
+        <button
+          type="button"
+          className={`nav-tab${activeTab === 'vault' ? ' active' : ''}`}
+          onClick={() => setActiveTab('vault')}
+        >
+          {`Vault${vaultEntries.length > 0 ? ` (${vaultEntries.length})` : ''}`}
         </button>
         <button
           type="button"
@@ -823,6 +1188,8 @@ export function OptionsApp() {
           <SessionsSection onReloadSessions={loadSessions} />
           <MemorySection onReloadGraph={reloadAllData} />
         </>
+      ) : activeTab === 'vault' ? (
+        <VaultSection onReload={loadVault} />
       ) : (
         <CapabilitiesSection onReload={loadCapabilities} />
       )}

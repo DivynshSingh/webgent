@@ -13,17 +13,18 @@ import type {
 } from './types.js';
 
 /**
- * Concrete HTML DOM parser implementation of `IPageParser`.
- * Scans live browser tabs via injected content script while automatically detecting
- * extensionless XML/PDF/binary responses if scripting fails on native viewers.
+ * Concrete WAI-ARIA Accessibility Tree parser implementation of `IPageParser`.
+ * Scans live browser tabs via the injected content script (computing ARIA roles,
+ * AccName 1.2 names/descriptions, states, Shadow DOM & same-origin iframe subtrees)
+ * while automatically detecting extensionless XML/PDF/binary responses.
  */
 export class HtmlDomParser implements IPageParser {
   readonly descriptor = {
     id: 'parser:html-dom',
-    name: 'HTML DOM Parser',
+    name: 'Accessibility Tree Parser',
     supportedKinds: ['html', 'text'],
     description:
-      'Extracts compressed DOM tree with #nodeIds, text blocks, and links (excluding <canvas>).'
+      'Extracts WAI-ARIA accessibility tree (roles, accessible names, states, Shadow DOM & same-origin iframes) with #nodeIds, text blocks, and links (excluding <canvas>).'
   };
 
   canHandle(kind: DocumentKind, hint: ParserFormatHint = 'auto'): boolean {

@@ -128,6 +128,40 @@ const mocks = vi.hoisted(() => ({
     if (msg.type === 'RESPOND_TOOL_SUGGESTION') {
       return { ok: true, suggestions: [] };
     }
+    if (msg.type === 'GET_VAULT_ENTRIES') {
+      return {
+        ok: true,
+        fileSchemeAllowed: false,
+        entries: [
+          {
+            uuid: 'v-name-1',
+            label: 'Full Name',
+            desc: 'Users full legal name',
+            tags: ['name', 'identity'],
+            kind: 'text',
+            createdAt: Date.now(),
+            updatedAt: Date.now()
+          }
+        ]
+      };
+    }
+    if (msg.type === 'SAVE_VAULT_TEXT_ENTRY') {
+      return {
+        ok: true,
+        entry: {
+          uuid: 'v-age-2',
+          label: 'Age',
+          desc: 'Users age',
+          tags: ['age'],
+          kind: 'text',
+          createdAt: Date.now(),
+          updatedAt: Date.now()
+        }
+      };
+    }
+    if (msg.type === 'REVEAL_VAULT_ENTRY') {
+      return { ok: true, revealed: { uuid: 'v-name-1', value: 'Alice Secret' } };
+    }
     return { ok: true };
   })
 }));
@@ -423,6 +457,69 @@ describe('OptionsApp React + Recoil Deck', () => {
       type: 'RESPOND_TOOL_SUGGESTION',
       suggestionId: 'sug-calc',
       action: 'approve'
+    });
+  });
+
+  it('renders Data Vault tab, adds personal entries without displaying raw values until revealed', async () => {
+    await act(async () => {
+      root = createRoot(container!);
+      root.render(
+        <RecoilRoot>
+          <OptionsApp />
+        </RecoilRoot>
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const vaultTabBtn = Array.from(container!.querySelectorAll('button.nav-tab')).find((b) =>
+      b.textContent?.includes('Vault')
+    ) as HTMLButtonElement;
+    expect(vaultTabBtn).toBeTruthy();
+    expect(vaultTabBtn.textContent).toContain('(1)');
+
+    act(() => {
+      vaultTabBtn.click();
+    });
+
+    expect(container!.textContent).toContain('Full Name');
+    expect(container!.textContent).toContain('v-name-1');
+    expect(container!.textContent).not.toContain('Alice Secret');
+
+    const revealBtn = Array.from(container!.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Reveal'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      revealBtn.click();
+      await Promise.resolve();
+    });
+    expect(container!.textContent).toContain('Alice Secret');
+
+    const labelInput = container!.querySelector('input[data-vault-field="label"]') as HTMLInputElement;
+    const descInput = container!.querySelector('input[data-vault-field="desc"]') as HTMLInputElement;
+    const tagsInput = container!.querySelector('input[data-vault-field="tags"]') as HTMLInputElement;
+    const valueInput = container!.querySelector('input[data-vault-field="value"]') as HTMLInputElement;
+
+    act(() => {
+      setInputValue(labelInput, 'Age');
+      setInputValue(descInput, 'Users age in years');
+      setInputValue(tagsInput, 'age, personal');
+      setInputValue(valueInput, '29');
+    });
+
+    const form = labelInput.closest('form') as HTMLFormElement;
+    await act(async () => {
+      form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mocks.sendMessageMock).toHaveBeenCalledWith({
+      type: 'SAVE_VAULT_TEXT_ENTRY',
+      label: 'Age',
+      desc: 'Users age in years',
+      tags: ['age', 'personal'],
+      value: '29'
     });
   });
 });

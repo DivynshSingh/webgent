@@ -201,7 +201,7 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   {
     name: 'open_tab',
     description:
-      'Opens a brand-new tab inside the managed Webgent tab group for a URL or web search query, waits for load, scans its simplified DOM with nodeIds, and returns tabId + DOM_TREE. Works even when 0 user tabs are shared.',
+      'Opens a brand-new tab inside the managed Webgent tab group for a URL or web search query, waits for load, scans its WAI-ARIA Accessibility Tree with #nodeIds, and returns tabId + AX_TREE. Works even when 0 user tabs are shared.',
     parameters: {
       type: 'object',
       properties: {
@@ -238,7 +238,7 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   {
     name: 'scan_page',
     description:
-      'Polymorphic page parser: scans HTML DOM (excluding <canvas>) or XML/sitemap/RSS documents into #nodeIds; gracefully reports unsupported binary/PDF files without crashing.',
+      'Polymorphic page parser: builds the WAI-ARIA Accessibility Tree (roles, AccName names, states, Shadow DOM & same-origin iframes; excluding <canvas>) or XML/sitemap/RSS documents into #nodeIds; gracefully reports unsupported binary/PDF files without crashing.',
     parameters: {
       type: 'object',
       properties: {
@@ -279,7 +279,7 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   {
     name: 'find_on_page',
     description:
-      'Searches DOM text, links, and form fields on a page for a query string, optionally scrolling to and highlighting matches.',
+      'Searches accessibility roles, names, descriptions, links, and form fields on a page for a query string, optionally scrolling to and highlighting matches.',
     parameters: {
       type: 'object',
       properties: {
@@ -361,7 +361,7 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   {
     name: 'click_element',
     description:
-      'Clicks an interactive DOM element by its #nodeId from scan_page (never <canvas>).',
+      'Clicks an interactive accessibility node by its #nodeId from scan_page (never <canvas>).',
     parameters: {
       type: 'object',
       properties: {
@@ -380,7 +380,7 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   {
     name: 'edit_element',
     description:
-      'Edits text/value in an input, textarea, select, or contenteditable DOM element by #nodeId (never <canvas>).',
+      'Edits text/value in an editable accessibility node (textbox, searchbox, combobox, or contenteditable) by #nodeId (never <canvas>).',
     parameters: {
       type: 'object',
       properties: {
@@ -509,6 +509,75 @@ export const AGENT_TOOLS: ToolDefinition[] = [
         }
       }
     }
+  },
+  {
+    name: 'search_vault',
+    description:
+      'Lists or searches the user\'s private Data Vault by description/tags (e.g., "users name", "users age", "resume link", "resume"). Returns ONLY { uuid, label, desc, kind, tags } — private personal values are never returned to the agent.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Optional search query (omit to list all available vault entries).'
+        },
+        kind: {
+          type: 'string',
+          enum: ['text', 'file'],
+          description: 'Optional filter for text fields vs file/PDF entries.'
+        }
+      }
+    }
+  },
+  {
+    name: 'fill_from_vault',
+    description:
+      'Fetches a personal text/link value by uuid internally inside the background worker (toolFetch(uuid)) and fills the target accessibility #nodeId directly without exposing the secret value to the agent.',
+    parameters: {
+      type: 'object',
+      properties: {
+        uuid: {
+          type: 'string',
+          description: 'Vault entry UUID obtained from search_vault.'
+        },
+        nodeId: {
+          type: 'integer',
+          description: 'Target editable accessibility nodeId from scan_page.'
+        },
+        submit: {
+          type: 'boolean',
+          description: 'Whether to press Enter / submit parent form after filling.'
+        },
+        tabId: {
+          type: 'integer',
+          description: 'Optional tabId. Omit for active tab.'
+        }
+      },
+      required: ['uuid', 'nodeId']
+    }
+  },
+  {
+    name: 'upload_from_vault',
+    description:
+      'Fetches a stored file/PDF (such as a resume) or local file reference by uuid inside the background worker and attaches it to a file upload #nodeId without exposing file contents or local paths to the agent.',
+    parameters: {
+      type: 'object',
+      properties: {
+        uuid: {
+          type: 'string',
+          description: 'File vault entry UUID obtained from search_vault.'
+        },
+        nodeId: {
+          type: 'integer',
+          description: 'Target file input or upload button #nodeId from scan_page.'
+        },
+        tabId: {
+          type: 'integer',
+          description: 'Optional tabId. Omit for active tab.'
+        }
+      },
+      required: ['uuid', 'nodeId']
+    }
   }
 ];
 
@@ -557,8 +626,8 @@ export function getToolFamilies(): ToolFamilyDescriptor[] {
     },
     {
       id: 'family:dom',
-      name: 'DOM Manipulation',
-      description: 'Element clicks, form editing, viewport scrolling, and scoped CSS injection.',
+      name: 'Accessibility Node Actions',
+      description: 'Element clicks, form editing, viewport scrolling, and scoped CSS injection via #nodeId.',
       tools: pick(['scroll_page', 'click_element', 'edit_element', 'apply_page_style'])
     },
     {
@@ -566,6 +635,12 @@ export function getToolFamilies(): ToolFamilyDescriptor[] {
       name: 'State-Node Knowledge',
       description: 'Persist and retrieve synthesized page summaries along browser state nodes.',
       tools: pick(['save_page_knowledge', 'query_stored_knowledge'])
+    },
+    {
+      id: 'family:vault',
+      name: 'Private Data Vault',
+      description: 'Searchable personal fields and resume/PDF uploads filled by UUID without exposing PII to the LLM.',
+      tools: pick(['search_vault', 'fill_from_vault', 'upload_from_vault'])
     }
   ];
 }

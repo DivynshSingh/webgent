@@ -393,7 +393,7 @@ describe('AgentCoordinator adaptive loop, dynamic planning, skills & traces', ()
     const archive = await sessionStore.exportArchive(finalSnap.activeSessionId);
     const session = archive.sessions[0]!;
     expect(session.pageContexts).toHaveLength(1);
-    expect(session.pageContexts[0]?.simplifiedDom).toContain('DOM_TREE:');
+    expect(session.pageContexts[0]?.simplifiedDom).toContain('AX_TREE:');
     expect(session.pageContexts[0]?.simplifiedDom).not.toContain('<html>');
 
     expect(session.traceLog[0]?.kind).toBe('user_message');

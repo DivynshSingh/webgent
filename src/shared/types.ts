@@ -64,11 +64,23 @@ export interface DomNodeAttrs {
   name?: string;
   placeholder?: string;
   ariaLabel?: string;
+  description?: string;
   value?: string;
+  valueText?: string;
+  level?: number;
   editable?: boolean;
   disabled?: boolean;
-  checked?: boolean;
+  readonly?: boolean;
+  required?: boolean;
+  invalid?: boolean;
+  focused?: boolean;
+  checked?: boolean | 'mixed';
   selected?: boolean;
+  expanded?: boolean;
+  pressed?: boolean | 'mixed';
+  current?: string;
+  inShadowDom?: boolean;
+  inIframe?: boolean;
 }
 
 export interface DomNodeSummary {
@@ -105,6 +117,9 @@ export interface DomStats {
   interactiveCount: number;
   linkCount: number;
   truncated: boolean;
+  shadowRootsTraversed?: number;
+  iframesTraversed?: number;
+  axMode?: 'wai-aria';
 }
 
 export interface CompressedDomGraph {
@@ -511,4 +526,36 @@ export interface ActionResult {
   viewport?: DomViewport;
   matches?: FindMatch[];
   domGraph?: CompressedDomGraph;
+}
+
+export type VaultEntryKind = 'text' | 'file';
+
+export interface VaultEntryMeta {
+  uuid: string;
+  label: string;
+  desc: string;
+  tags: string[];
+  kind: VaultEntryKind;
+  fileName?: string;
+  mimeType?: string;
+  fileSize?: number;
+  hasLocalPath?: boolean;
+  hasFileBlob?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface VaultEntryPrivate extends VaultEntryMeta {
+  value?: string;
+  localPath?: string;
+}
+
+export interface VaultSearchHit {
+  uuid: string;
+  label: string;
+  desc: string;
+  tags: string[];
+  kind: VaultEntryKind;
+  fileName?: string;
+  mimeType?: string;
 }

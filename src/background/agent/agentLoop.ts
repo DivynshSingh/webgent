@@ -28,6 +28,7 @@ import {
   toPublicSettingsSummary
 } from '../storage/settingsStore.js';
 import type { TabManager } from '../tabs/tabManager.js';
+import { DataVaultStore } from '../vault/dataVaultStore.js';
 import { defaultParserRegistry } from './parsers/parserRegistry.js';
 import {
   buildAutoSkillName,
@@ -84,7 +85,8 @@ export class AgentCoordinator {
     private readonly llmClient: LLMInferenceClient,
     private readonly sessionStore: SessionStore = new SessionStore(),
     private readonly skillStore: SkillStore = new SkillStore(),
-    private readonly toolSuggestionStore: ToolSuggestionStore = new ToolSuggestionStore()
+    private readonly toolSuggestionStore: ToolSuggestionStore = new ToolSuggestionStore(),
+    private readonly dataVaultStore: DataVaultStore = new DataVaultStore()
   ) {}
 
   isRunning(): boolean {
@@ -1115,6 +1117,7 @@ export class AgentCoordinator {
               tabManager: this.tabManager,
               sessionStore: this.sessionStore,
               toolSuggestionStore: this.toolSuggestionStore,
+              dataVaultStore: this.dataVaultStore,
               targetSessionId: runSessionId,
               planNodeId: activePlanNodeId,
               signal: abortController.signal,
